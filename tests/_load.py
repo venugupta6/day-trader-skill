@@ -5,6 +5,7 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIX = os.path.join(ROOT, "tests", "fixtures")
+os.environ["TRADER_TEST_ALLOW_ISOLATED_PAPER_PATHS"] = "1"
 
 
 def load(folder, name):

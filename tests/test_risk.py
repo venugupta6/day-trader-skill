@@ -1,522 +1,372 @@
-import datetime
-import io
-import json
-import os
-import tempfile
+import hashlib
 import unittest
-from contextlib import redirect_stdout, redirect_stderr
 
-from _load import load, ROOT, FIX
+from _load import load
 
 check = load("trader-risk", "check")
-ticket = load("trader-broker", "ticket")
-
-CFG_PATH = os.path.join(ROOT, "trader-budget", "config.example.json")
-TSLA_PATH = os.path.join(FIX, "trader-risk", "orders-tsla.json")
-V1_ORDERS_PATH = os.path.join(FIX, "trader-risk", "orders-reel.json")
-NOW = "2026-10-19 10:15"
+market = load("", "trader_market")
+NOW = check.parse_now("2026-10-19 10:15")
 TODAY = "2026-10-19"
-V1_TODAY = "2026-10-13"
-PRICES = {"AAPL": 341.27, "AXP": 309.84, "GOOGL": 353.78, "KO": 90.11, "BAC": 53.96}
-QUOTE_TIME = datetime.datetime(2026, 10, 19, 14, 52, 13)   # Yahoo's TSLA quote 366.475, 10:52:13 New York
-# v1's rules with every day-trade check switched off: the long-term checks still hold
-V1 = {"budget": 5000, "cash_buffer_pct": 10, "max_position_pct": 25, "max_order_usd": 2000, "min_order_usd": 5,
-      "max_orders_per_day": 10, "require_stop": False, "no_entries_before": None, "no_entries_after": None,
-      "max_trades_per_day": 0, "max_daily_loss_usd": 0, "max_loss_per_trade_usd": 0, "min_reward_risk": 0}
 
 
-def at(text):
-    return check.parse_now(text)
+def equity_order(**overrides):
+    order = {
+        "market": "NSE",
+        "symbol": "NSECO",
+        "asset_class": "equity",
+        "currency": "INR",
+        "side": "buy",
+        "qty": "8",
+        "type": "market",
+        "time_in_force": "day",
+        "order_class": "bracket",
+        "take_profit_price": "85.86",
+        "stop_loss_price": "74.14",
+        "plan": {"entry": 80, "stop": 74.14, "target": 85.86},
+    }
+    order.update(overrides)
+    return order
 
 
-def cfg(**over):
-    with open(CFG_PATH) as fh:
-        c = json.load(fh)
-    c.update(over)
-    return c
+def simulated_record(symbol, date=TODAY, side="buy", kind="entry", max_loss=1,
+                     status="simulated_filled"):
+    return {"status": status, "date": date, "symbol": symbol, "side": side,
+            "kind": kind, "max_loss": max_loss, "filled_qty": 1, "filled_price": 1,
+            "transaction_id": _transaction_id(date, symbol, side),
+            "execution_mode": "paper_simulation", "market": "NSE", "currency": "INR"}
 
 
-def v1(**over):
-    c = dict(V1)
-    c.update(over)
-    return c
+def _transaction_id(date, symbol, side, sequence=0):
+    payload = "%s|%s|%s|%s" % (date, symbol, side, sequence)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
 
-def tsla(**over):
-    with open(TSLA_PATH) as fh:
-        o = json.load(fh)["orders"][0]
-    o.update(over)
-    return o
+def _transaction(date, symbol, side, qty, price, sequence=0):
+    return {"transaction_id": _transaction_id(date, symbol, side, sequence),
+            "date": date, "symbol": symbol, "side": side, "qty": qty, "price": price}
 
 
-def bracket(sym, qty, entry, stop, target):
-    return {"symbol": sym, "side": "buy", "qty": str(qty), "type": "market", "time_in_force": "day",
-            "order_class": "bracket", "take_profit_limit_price": "%.2f" % target,
-            "stop_loss_stop_price": "%.2f" % stop,
-            "plan": {"entry": entry, "stop": stop, "target": target}}
+def custom_order(symbol, qty="1", entry=80, stop=77.5, target=85):
+    return equity_order(
+        symbol=symbol, qty=str(qty), stop_loss_price=stop, take_profit_price=target,
+        plan={"entry": entry, "stop": stop, "target": target},
+    )
 
 
-def v1_orders():
-    with open(V1_ORDERS_PATH) as fh:
-        return json.load(fh)["orders"]
+class PaperRisk(unittest.TestCase):
+    def test_untagged_or_non_inr_quote_files_are_rejected(self):
+        for prices in (
+            {"prices": {"NSECO": 80}},
+            {"market": "NSE", "currency": "USD", "prices": {"NSECO": 80}},
+            {"market": "NSE", "currency": "INR", "NSECO": 80},
+        ):
+            with self.subTest(prices=prices), self.assertRaises(check.RiskError):
+                check.load_prices(prices)
 
+    def test_invalid_nonfinite_and_nonpositive_quotes_are_rejected(self):
+        for price in (0, -1, True, float("nan"), float("inf"), float("-inf"), "not-a-price"):
+            document = {"market": "NSE", "currency": "INR", "prices": {"NSECO": price}}
+            with self.subTest(price=price), self.assertRaises(check.RiskError):
+                check.load_prices(document)
 
-def buy(sym, usd):
-    return {"symbol": sym, "side": "buy", "notional": str(usd), "type": "market", "time_in_force": "day"}
+    def test_fresh_stale_future_missing_and_undated_prices(self):
+        stamp = lambda value: check.parse_utc(value)
+        scenarios = (
+            ("fresh", 82, stamp("2026-10-19T04:40:00Z"), 82, True),
+            ("stale", 82, stamp("2026-10-19T04:29:00Z"), 80, False),
+            ("future", 82, stamp("2026-10-19T05:05:00Z"), 80, False),
+            ("undated", 82, None, 80, False),
+            ("missing", None, None, 80, False),
+        )
+        for name, quote, timestamp, expected_entry, fresh in scenarios:
+            with self.subTest(name=name):
+                prices = {"NSECO": quote} if quote is not None else {}
+                times = {"NSECO": timestamp} if quote is not None else {}
+                result = check.check([custom_order("NSECO")], {}, prices=prices,
+                                     now=NOW, price_times=times)
+                order = result["results"][0]
+                self.assertEqual(order["entry_ref"], expected_entry)
+                self.assertEqual(order["entry_ref_from"] == "price", fresh)
+                self.assertEqual(order["risk_per_share"], expected_entry - 77.5)
 
+    def test_limit_order_risk_uses_the_limit_price(self):
+        order = custom_order("NSECO")
+        order.update({"type": "limit", "limit_price": 79})
+        result = check.check([order], {}, prices={"NSECO": 84}, now=NOW)
+        risk = result["results"][0]
+        self.assertEqual(risk["entry_ref"], 79)
+        self.assertEqual(risk["entry_ref_from"], "limit")
+        self.assertEqual(risk["risk_per_share"], 1.5)
 
-def placed(sym, side="buy", day=TODAY, max_loss=46.88, kind=None, status="placed"):
-    r = {"symbol": sym, "side": side, "status": status, "date": day, "at": day + "T10:20:00-04:00"}
-    if max_loss is not None:
-        r["max_loss"] = max_loss
-    if kind:
-        r["kind"] = kind
-    return r
+    def test_max_order_and_minimum_order_limits_are_independent(self):
+        over_max = custom_order("NSECO", qty="51")
+        max_result = check.check([over_max], {"max_order_inr": 4000}, prices={"NSECO": 80},
+                                 now=NOW)
+        self.assertEqual(max_result["results"][0]["verdict"], "BLOCK")
+        self.assertIn("max order", " ".join(max_result["results"][0]["reasons"]))
 
+        under_min = custom_order("NSECO", qty="1", entry=4, stop=3, target=5)
+        min_result = check.check([under_min], {"min_order_inr": 100}, prices={"NSECO": 4},
+                                 now=NOW)
+        self.assertEqual(min_result["results"][0]["verdict"], "BLOCK")
+        self.assertIn("minimum order", " ".join(min_result["results"][0]["reasons"]))
 
-def verdicts(res):
-    return [r["verdict"] for r in res["results"]]
+    def test_invalid_proposal_quantities_are_blocked_without_numeric_exceptions(self):
+        for quantity in ("nan", "inf", "-inf", "0", "-1", "1.5", True):
+            with self.subTest(quantity=quantity):
+                order = custom_order("NSECO", qty=quantity)
+                order.update({"order_class": None, "stop_loss_price": None,
+                              "take_profit_price": None})
+                result = check.check([order], {}, prices={"NSECO": 80}, now=NOW)
+                self.assertEqual(result["results"][0]["verdict"], "BLOCK")
+                self.assertIn("qty", " ".join(result["results"][0]["reasons"]))
 
+    def test_valid_trade_uses_inr_profile_and_fixed_capital(self):
+        result = check.check([equity_order()], {}, prices={"NSECO": 80}, now=NOW)
+        order = result["results"][0]
+        self.assertEqual(order["verdict"], "PASS")
+        self.assertEqual((order["value_inr"], order["max_loss"]), (640, 46.88))
+        self.assertEqual(result["execution_mode"], "paper_simulation")
+        self.assertEqual(result["currency"], "INR")
+        self.assertEqual(result["initial_paper_capital"], 1000)
+        self.assertEqual(result["cash_after"], 360)
+        self.assertTrue(any("holiday calendar unavailable" in w for w in result["warnings"]))
 
-def reasons(res, i=0):
-    return " | ".join(res["results"][i]["reasons"])
+    def test_cash_and_loss_limits_block_oversized_proposal(self):
+        order = equity_order(qty="12")
+        result = check.check([order], {}, prices={"NSECO": 80}, now=NOW)
+        reasons = " ".join(result["results"][0]["reasons"])
+        self.assertEqual(result["results"][0]["verdict"], "BLOCK")
+        self.assertIn("cash:", reasons)
+        self.assertIn("position:", reasons)
+        self.assertIn("loss:", reasons)
 
+    def test_currency_and_asset_class_must_be_nse_equity_inr(self):
+        for order, reason in (
+            (equity_order(market="NYSE"), "market:"),
+            (equity_order(currency="USD"), "currency:"),
+            (equity_order(asset_class="option"), "asset:"),
+            (equity_order(asset_class="future"), "asset:"),
+            (equity_order(symbol="NSECO26OCTFUT"), "asset:"),
+        ):
+            with self.subTest(order=order):
+                result = check.check([order], {}, prices={"NSECO": 80}, now=NOW)
+                self.assertEqual(result["results"][0]["verdict"], "BLOCK")
+                self.assertIn(reason, " ".join(result["results"][0]["reasons"]))
 
-def warnings(res, i=0):
-    return " | ".join(res["results"][i]["warnings"])
+    def test_unsafe_configuration_is_rejected(self):
+        for override in (
+            {"initial_paper_capital": 5000},
+            {"budget": 5000},
+            {"currency": "USD"},
+            {"market": "NYSE"},
+            {"timezone": "America/New_York"},
+            {"live_trading_enabled": True},
+            {"margin_enabled": True},
+            {"allow_short": True},
+            {"allow_options": True},
+            {"allow_futures": True},
+            {"broker": "alpaca"},
+            {"max_order_usd": 4000},
+        ):
+            with self.subTest(override=override), self.assertRaises(check.RiskError):
+                check.check([equity_order()], override, now=NOW)
 
+    def test_missing_portfolio_uses_central_capital(self):
+        result = check.check([equity_order()], {}, prices={"NSECO": 80}, now=NOW)
+        self.assertEqual(result["cash_after"], 360)
+        self.assertEqual(result["initial_paper_capital"], market.INITIAL_PAPER_CAPITAL)
 
-class TheReel(unittest.TestCase):
-    def test_the_tsla_bracket_passes_every_check(self):
-        res = check.check([tsla()], cfg(), now=at(NOW))
-        r = res["results"][0]
-        self.assertEqual(r["verdict"], "PASS", r["reasons"])
-        self.assertEqual(r["reasons"], [])
-        self.assertEqual(r["warnings"], [])
-        self.assertEqual((r["kind"], r["entry_ref"], r["stop"], r["target"]), ("entry", 364.18, 358.32, 370.04))
-        self.assertEqual((r["risk_per_share"], r["max_loss"], r["reward_risk"]), (5.86, 46.88, 1.0))
-        self.assertEqual(r["value_usd"], 2913.44)
-        self.assertEqual(res["cash_after"], 2086.56)
-        self.assertEqual(res["date"], TODAY)
-        self.assertIs(res["paper"], True)
-
-    def test_nine_shares_is_blocked_by_the_max_loss_only(self):
-        res = check.check([tsla(qty="9")], cfg(), now=at(NOW))
-        self.assertEqual(verdicts(res), ["BLOCK"])
-        self.assertEqual(res["results"][0]["reasons"],
-                         ["loss: 9 shares x 5.86 risk a share = $52.74 at the stop, over your $50 max loss per trade"])
-
-    def test_fingerprint_is_shared_with_the_broker(self):
-        o = tsla()
-        self.assertEqual(check.fingerprint(o), ticket.fingerprint(o))
-        self.assertEqual(check.fingerprint(dict(o, why="anything", plan={})), check.fingerprint(o))
-        self.assertNotEqual(check.fingerprint(dict(o, qty="9")), check.fingerprint(o))
-        self.assertNotEqual(check.fingerprint(dict(o, stop_loss_stop_price="358.00")), check.fingerprint(o))
-        self.assertEqual(check.ALPACA_FIELDS, ticket.ALPACA_FIELDS)
-
-    def test_cli(self):
-        with tempfile.TemporaryDirectory() as d:
-            out = os.path.join(d, "state", "risk.json")
-            none = os.path.join(d, "none")
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                code = check.main(["--orders", TSLA_PATH, "--config", CFG_PATH, "--portfolio", none,
-                                   "--prices", none, "--state", none, "--now", NOW, "--out", out])
-            text = buf.getvalue()
-            self.assertEqual(code, 0)
-            self.assertIn("PASS  #1 buy TSLA 8 shares, entry", text)
-            self.assertIn("entry 364.18 (the plan's entry), stop 358.32, target 370.04: risk 5.86 a share", text)
-            self.assertIn("max loss $46.88 (limit $50), reward:risk 1.00 (min 1)", text)
-            self.assertIn("1 passed, 0 blocked at 2026-10-19 10:15 New York", text)
-            self.assertIn("not financial advice", text)
-            with open(out) as fh:
-                rec = json.load(fh)
-            self.assertEqual(rec["date"], TODAY)
-            self.assertEqual(rec["results"][0]["kind"], "entry")
-            self.assertEqual(rec["results"][0]["fingerprint"], check.fingerprint(tsla()))
-
-
-class DayTradeChecks(unittest.TestCase):
-    def one(self, order, now=NOW, **over):
-        return check.check([order], cfg(**over), now=at(now))
-
-    def test_a_stop_is_required(self):
-        o = tsla()
-        for k in ("order_class", "take_profit_limit_price", "stop_loss_stop_price", "plan"):
-            o.pop(k)
-        o["plan"] = {"entry": 364.18}
-        res = self.one(o)
-        self.assertIn("stop: no stop", reasons(res))
-        res = self.one(o, require_stop=False, min_reward_risk=0)
-        self.assertEqual(verdicts(res), ["PASS"])
-        self.assertIn("no stop", warnings(res))
-
-    def test_a_plan_stop_counts_but_warns(self):
-        o = tsla()
-        for k in ("order_class", "take_profit_limit_price", "stop_loss_stop_price"):
-            o.pop(k)
-        res = self.one(o)
-        self.assertEqual(verdicts(res), ["PASS"])
-        self.assertIn("in the plan only", warnings(res))
-        self.assertEqual(res["results"][0]["max_loss"], 46.88)
-
-    def test_stop_and_target_on_the_right_side(self):
-        self.assertIn("must be below the entry 364.18", reasons(self.one(tsla(stop_loss_stop_price="365.00"))))
-        res = self.one(tsla(take_profit_limit_price="364.00"))
-        self.assertIn("target: the target 364.00 must be above the entry 364.18", reasons(res))
-
-    def test_reward_risk(self):
-        res = self.one(tsla(take_profit_limit_price="368.00"))
-        self.assertIn("reward:risk: 0.65", reasons(res))
-        self.assertEqual(verdicts(self.one(tsla(take_profit_limit_price="368.00"), min_reward_risk=0.5)), ["PASS"])
-
-    def test_a_fresh_higher_price_is_the_entry(self):
-        later = at("2026-10-19 10:55")
-        res = check.check([tsla()], cfg(), prices={"TSLA": 366.475}, now=later, price_times={"TSLA": QUOTE_TIME})
-        r = res["results"][0]
-        self.assertEqual((r["entry_ref"], r["entry_ref_from"], r["risk_per_share"]), (366.48, "price", 8.16))
-        self.assertIn("loss: 8 shares x 8.16 risk a share = $65.28", reasons(res))
-
-    def test_a_stale_or_future_price_is_not_used(self):
-        for now in ("2026-10-19 11:30", "2026-10-19 10:15"):
-            res = check.check([tsla()], cfg(), prices={"TSLA": 366.475}, now=at(now),
-                              price_times={"TSLA": QUOTE_TIME})
-            self.assertEqual(verdicts(res), ["PASS"], now)
-            self.assertEqual(res["results"][0]["entry_ref"], 364.18)
-            self.assertIn("older than 15 minutes", warnings(res))
-
-    def test_a_lower_price_does_not_shrink_the_risk(self):
-        res = check.check([tsla()], cfg(), prices={"TSLA": 360.00}, now=at(NOW))
-        self.assertEqual(res["results"][0]["entry_ref"], 364.18)
-
-    def test_a_limit_order_uses_its_limit_price(self):
-        o = tsla(type="limit", limit_price="364.00")
-        res = check.check([o], cfg(), prices={"TSLA": 366.475}, now=at(NOW))
-        r = res["results"][0]
-        self.assertEqual((r["entry_ref"], r["max_loss"], r["verdict"]), (364.0, 45.44, "PASS"))
-
-    def test_daily_loss_and_trades_per_day(self):
-        two = {"orders": [placed("AAPL"), placed("AMD")]}
-        res = check.check([tsla()], cfg(), state=two, now=at(NOW))
-        self.assertEqual(verdicts(res), ["PASS"])
-        self.assertIn("today before this: 2 of 3 trades, $93.76 of $150 daily loss", res["results"][0]["info"][-1])
-        three = {"orders": [placed("AAPL"), placed("AMD"), placed("NVDA")]}
-        res = check.check([tsla()], cfg(), state=three, now=at(NOW))
-        why = reasons(res)
-        self.assertIn("trades: 3 entries placed today", why)
-        self.assertIn("daily loss: $140.64 already at risk today plus $46.88 for this one = $187.52, over your $150",
-                      why)
-        yesterday = {"orders": [placed(s, day="2026-10-16") for s in ("AAPL", "AMD", "NVDA")]}
-        self.assertEqual(verdicts(check.check([tsla()], cfg(), state=yesterday, now=at(NOW))), ["PASS"])
-
-    def test_exits_and_declines_do_not_count_as_trades(self):
-        st = {"orders": [placed("AAPL"), placed("AAPL", side="sell", kind="exit", max_loss=None),
-                         placed("AMD", status="declined"), placed("NVDA", status="failed")]}
-        res = check.check([tsla()], cfg(), state=st, now=at(NOW))
-        self.assertEqual(verdicts(res), ["PASS"])
-        self.assertEqual(res["today"]["entries_placed"], 1)
-
-    def test_the_batch_counts_toward_the_daily_limits(self):
-        orders = [bracket(s, 1, 50.0, 10.0, 90.0) for s in ("AAA", "BBB", "CCC", "DDD")]
-        res = check.check(orders, cfg(), now=at(NOW))
-        self.assertEqual(verdicts(res), ["PASS", "PASS", "PASS", "BLOCK"])
-        why = reasons(res, 3)
-        self.assertIn("trades: 0 entries placed today plus 3 passed earlier", why)
-        self.assertIn("daily loss: $120 already at risk today plus $40 for this one = $160", why)
-
-    def test_entry_window_new_york_time(self):
-        cases = [("2026-10-19 09:44", "no new entries before 09:45 New York (it is 09:44)"),
-                 ("2026-10-19 15:31", "no new entries after 15:30 New York (it is 15:31)"),
-                 ("2026-10-19 08:00", "the market is closed (Mon 2026-10-19 08:00"),
-                 ("2026-10-19 16:05", "the market is closed"),
-                 ("2026-10-17 10:15", "the market is closed today (weekend"),
-                 ("2026-11-26 10:15", "the market is closed today (NYSE holiday: Thanksgiving Day"),
-                 ("2026-11-27 12:31", "no new entries after 12:30 New York"),
-                 ("2026-11-27 13:05", "the market is closed"),
-                 ("2026-11-02T14:40:00Z", "no new entries before 09:45 New York (it is 09:40)")]
-        for now, want in cases:
-            res = self.one(tsla(), now=now)
-            self.assertIn("window: " + want, reasons(res), now)
-        for now in ("2026-10-19 09:45", "2026-10-19 15:30", "2026-11-27 12:30", "2026-11-02T15:15:00Z",
-                    "2026-10-30T14:40:00Z", "2026-03-09T13:50:00Z"):
-            self.assertEqual(verdicts(self.one(tsla(), now=now)), ["PASS"], now)
-        self.assertIn("early close", " ".join(self.one(tsla(), now="2026-11-27 12:30")["warnings"]))
-        res = self.one(tsla(), now="2026-10-17 10:15", no_entries_before=None, no_entries_after=None)
-        self.assertEqual(verdicts(res), ["PASS"])
+    def test_portfolio_with_increased_capital_is_rejected(self):
+        portfolio = {"currency": "INR", "initial_capital": 5000, "cash": 5000, "positions": []}
         with self.assertRaises(check.RiskError):
-            self.one(tsla(), no_entries_before="9.45am")
+            check.check([equity_order()], {}, portfolio=portfolio, now=NOW)
 
-    def test_the_window_uses_new_york_time_not_the_machine(self):
-        self.assertEqual(check.to_eastern(at("2026-10-19 10:15")), datetime.datetime(2026, 10, 19, 10, 15))
-        self.assertEqual(at("2026-10-19 10:15"), datetime.datetime(2026, 10, 19, 14, 15))
-        self.assertEqual(at("2026-12-01 10:15"), datetime.datetime(2026, 12, 1, 15, 15))
+    def test_usd_style_orders_and_unsigned_modes_cannot_pass(self):
+        order = equity_order()
+        del order["currency"]
+        result = check.check([order], {}, now=NOW)
+        self.assertEqual(result["results"][0]["verdict"], "BLOCK")
+        self.assertIn("currency:", " ".join(result["results"][0]["reasons"]))
+        order = equity_order()
+        del order["qty"]
+        order["notional"] = "100"
+        result = check.check([order], {}, now=NOW)
+        self.assertIn("notional_inr", " ".join(result["results"][0]["reasons"]))
 
-    def test_pdt_guard(self):
-        def trade(day):
-            return [placed("X" + day[-2:], day=day), placed("X" + day[-2:], side="sell", day=day, kind="exit",
-                                                            status="filled", max_loss=None)]
-        st = {"orders": trade("2026-10-13") + trade("2026-10-14") + trade("2026-10-15")}
-        self.assertEqual(verdicts(self.one(tsla())), ["PASS"])
-        res = check.check([tsla()], cfg(pdt_guard=True), state=st, now=at(NOW))
-        self.assertIn("pdt: 3 day trades in the last 5 business days", reasons(res))
-        self.assertEqual(verdicts(check.check([tsla()], cfg(), state=st, now=at(NOW))), ["PASS"])
-        old = {"orders": trade("2026-10-12") + trade("2026-10-14") + trade("2026-10-15")}
-        self.assertEqual(verdicts(check.check([tsla()], cfg(pdt_guard=True), state=old, now=at(NOW))), ["PASS"])
-        pending = {"orders": trade("2026-10-14") + trade("2026-10-15") + [placed("AMD")]}
-        res = check.check([tsla()], cfg(pdt_guard=True), state=pending, now=at(NOW))
-        self.assertIn("pdt: 3 day trades", reasons(res))
-        buy_only = {"orders": [placed("AMD", day="2026-10-15"), placed("NVDA", day="2026-10-16")]}
-        self.assertEqual(check.day_trades(buy_only, TODAY)[0], 0)
+    def test_short_sale_and_derivatives_are_blocked(self):
+        short = equity_order(side="sell", order_class=None, stop_loss_price=None, take_profit_price=None)
+        result = check.check([short], {}, now=NOW)
+        self.assertEqual(result["results"][0]["verdict"], "BLOCK")
+        self.assertIn("short:", " ".join(result["results"][0]["reasons"]))
 
-    def test_a_short_entry_when_allowed(self):
-        short = {"symbol": "TSLA", "side": "sell", "qty": "8", "type": "market", "time_in_force": "day",
-                 "order_class": "bracket", "take_profit_limit_price": "358.32", "stop_loss_stop_price": "370.04",
-                 "plan": {"entry": 364.18}}
-        res = self.one(short)
-        self.assertIn("short: selling more TSLA than you hold", reasons(res))
-        res = self.one(short, allow_short=True)
-        r = res["results"][0]
-        self.assertEqual((r["verdict"], r["kind"], r["max_loss"], r["reward_risk"]), ("PASS", "entry", 46.88, 1.0))
-        res = self.one(dict(short, stop_loss_stop_price="360.00"), allow_short=True)
-        self.assertIn("must be above the entry 364.18 for a sell", reasons(res))
+    def test_exit_can_pass_after_entry_window_if_shares_are_held(self):
+        portfolio = {
+            "market": "NSE",
+            "currency": "INR",
+            "initial_capital": 1000,
+            "cash": 360,
+            "transactions": [_transaction(TODAY, "NSECO", "buy", 8, 80)],
+            "positions": [{"ticker": "NSECO", "shares": 8, "lots": [
+                {"date": TODAY, "shares": 8, "cost": 640},
+            ]}],
+        }
+        sell = equity_order(side="sell", qty="8", order_class=None,
+                            stop_loss_price=None, take_profit_price=None, plan={})
+        late = check.parse_now("2026-10-19 15:30")
+        result = check.check([sell], {}, portfolio=portfolio, prices={"NSECO": 80}, now=late)
+        self.assertEqual(result["results"][0]["verdict"], "PASS")
+        self.assertEqual(result["results"][0]["kind"], "exit")
 
-    def test_bracket_format(self):
-        self.assertIn("whole-share qty", reasons(self.one(dict(tsla(qty=None), notional="2900"))))
-        self.assertIn("whole shares only", reasons(self.one(tsla(qty="8.5"))))
-        self.assertIn("time_in_force day or gtc", reasons(self.one(tsla(time_in_force="ioc"))))
-        self.assertEqual(verdicts(self.one(tsla(time_in_force="gtc"))), ["PASS"])
-        o = tsla()
-        o.pop("take_profit_limit_price")
-        self.assertIn("needs both take_profit_limit_price and stop_loss_stop_price", reasons(self.one(o)))
-        self.assertIn("needs a stop_loss_stop_price", reasons(self.one(dict(tsla(), stop_loss_stop_price=None,
-                                                                            stop_loss_limit_price="357.00"))))
-        self.assertIn("as a string", warnings(self.one(tsla(stop_loss_stop_price=358.32))))
+    def test_shared_session_boundary_and_ist_cutoff(self):
+        order = equity_order()
+        before_open = check.check([order], {}, prices={"NSECO": 80},
+                                  now=check.parse_now("2026-10-19 09:14"))
+        at_cutoff = check.check([order], {}, prices={"NSECO": 80},
+                                now=check.parse_now("2026-10-19 09:45"))
+        after_close = check.check([order], {}, prices={"NSECO": 80},
+                                  now=check.parse_now("2026-10-19 15:30"))
+        self.assertEqual(before_open["results"][0]["verdict"], "BLOCK")
+        self.assertEqual(at_cutoff["results"][0]["verdict"], "PASS")
+        self.assertEqual(after_close["results"][0]["verdict"], "BLOCK")
 
-    def test_extended_hours(self):
-        lim = {"symbol": "KO", "side": "buy", "qty": "1", "type": "limit", "limit_price": "90",
-               "time_in_force": "gtc", "extended_hours": True}
-        res = check.check([lim], v1(), prices=PRICES, today=V1_TODAY)
-        self.assertEqual(verdicts(res), ["PASS"])
-        res = check.check([dict(lim, type="market", limit_price=None)], v1(), prices=PRICES, today=V1_TODAY)
-        self.assertIn("extended hours needs a limit order", reasons(res))
+    def test_only_simulated_fills_count_for_daily_duplicate_limit(self):
+        state = {"orders": [{
+            "status": "simulated_filled", "date": TODAY, "symbol": "NSECO", "side": "buy",
+            "kind": "entry", "max_loss": 46.88, "filled_qty": 8, "filled_price": 80,
+            "transaction_id": _transaction_id(TODAY, "NSECO", "buy"),
+            "execution_mode": "paper_simulation", "market": "NSE", "currency": "INR",
+        }]}
+        portfolio = {
+            "market": "NSE", "currency": "INR", "initial_capital": 1000, "cash": 360,
+            "transactions": [_transaction(TODAY, "NSECO", "buy", 8, 80)],
+            "positions": [{"ticker": "NSECO", "shares": 8, "lots": [
+                {"date": TODAY, "shares": 8, "cost": 640},
+            ]}],
+        }
+        result = check.check([equity_order()], {}, portfolio=portfolio, state=state,
+                             prices={"NSECO": 80}, now=NOW)
+        self.assertEqual(result["today"]["simulated_orders"], 1)
+        self.assertEqual(result["today"]["loss_at_risk_inr"], 46.88)
+        self.assertIn("already simulated today", " ".join(result["results"][0]["reasons"]))
 
+    def test_cumulative_daily_loss_and_daily_entries_orders_are_enforced(self):
+        state = {"orders": [simulated_record("OTHER", max_loss=148)]}
+        portfolio = {
+            "market": "NSE", "currency": "INR", "initial_capital": 1000, "cash": 999,
+            "transactions": [_transaction(TODAY, "OTHER", "buy", 1, 1)],
+            "positions": [{"ticker": "OTHER", "shares": 1, "lots": [
+                {"date": TODAY, "shares": 1, "cost": 1},
+            ]}],
+        }
+        loss = check.check([custom_order("NSECO")], {"max_daily_loss_inr": 150},
+                           portfolio=portfolio, state=state, prices={"NSECO": 80}, now=NOW)
+        self.assertEqual(loss["results"][0]["verdict"], "BLOCK")
+        self.assertIn("daily loss:", " ".join(loss["results"][0]["reasons"]))
 
-class Exits(unittest.TestCase):
-    PF = {"cash": 2086.56, "positions": [{"ticker": "TSLA", "shares": 8,
-                                           "lots": [{"date": TODAY, "shares": 8, "cost": 2913.44}]}]}
-    SELL = {"symbol": "TSLA", "side": "sell", "qty": "8", "type": "market", "time_in_force": "day"}
+        entries = {"orders": [simulated_record("OTHER")]}
+        trade_cap = check.check([custom_order("NSECO")], {"max_trades_per_day": 1},
+                                portfolio=portfolio, state=entries, prices={"NSECO": 80}, now=NOW)
+        order_cap = check.check([custom_order("NSECO")], {"max_orders_per_day": 1},
+                                portfolio=portfolio, state=entries, prices={"NSECO": 80}, now=NOW)
+        self.assertIn("trades:", " ".join(trade_cap["results"][0]["reasons"]))
+        self.assertIn("daily limit:", " ".join(order_cap["results"][0]["reasons"]))
 
-    def test_getting_out_is_never_blocked_by_the_day_limits(self):
-        full = {"orders": [placed("TSLA"), placed("AMD"), placed("NVDA")] +
-                          [placed("T%d" % i, max_loss=1) for i in range(6)] +
-                          [placed("TSLA", side="sell", kind="exit", max_loss=None)]}
-        c = cfg(blocked=["TSLA"], max_order_usd=100, max_daily_loss_usd=50)
-        res = check.check([self.SELL], c, portfolio=self.PF, state=full, now=at("2026-10-19 15:58"))
-        r = res["results"][0]
-        self.assertEqual((r["verdict"], r["kind"]), ("PASS", "exit"), r["reasons"])
-        why = warnings(res)
-        for word in ("blocked:", "duplicate:", "daily limit:"):
-            self.assertIn("exit, not blocked: " + word, why)
-        self.assertNotIn("price", why)
-        res = check.check([self.SELL], cfg(), portfolio=self.PF, now=at("2026-10-17 12:00"))
-        self.assertEqual(verdicts(res), ["PASS"])
+    def test_batch_entries_cannot_cross_daily_loss_trade_or_order_caps(self):
+        orders = [custom_order("FIRST"), custom_order("SECOND")]
+        loss = check.check(orders, {"max_daily_loss_inr": 3},
+                           prices={"FIRST": 80, "SECOND": 80}, now=NOW)
+        trades = check.check(orders, {"max_trades_per_day": 1},
+                             prices={"FIRST": 80, "SECOND": 80}, now=NOW)
+        daily_orders = check.check(orders, {"max_orders_per_day": 1},
+                                   prices={"FIRST": 80, "SECOND": 80}, now=NOW)
+        for result, phrase in ((loss, "daily loss:"), (trades, "trades:"),
+                               (daily_orders, "daily limit:")):
+            with self.subTest(phrase=phrase):
+                self.assertEqual([r["verdict"] for r in result["results"]], ["PASS", "BLOCK"])
+                self.assertIn(phrase, " ".join(result["results"][1]["reasons"]))
 
-    def test_a_partial_exit_and_the_rest(self):
-        half = dict(self.SELL, qty="4")
-        res = check.check([half, half], cfg(), portfolio=self.PF, prices={"TSLA": 366.0}, now=at(NOW))
-        self.assertEqual(verdicts(res), ["PASS", "PASS"])
-        self.assertEqual([r["kind"] for r in res["results"]], ["exit", "exit"])
-        self.assertIn("exit, not blocked: duplicate", warnings(res, 1))
-        res = check.check([half, half, half], cfg(), portfolio=self.PF, prices={"TSLA": 366.0}, now=at(NOW))
-        self.assertEqual(verdicts(res), ["PASS", "PASS", "BLOCK"])
-        self.assertIn("short:", reasons(res, 2))
+    def test_day_rollover_excludes_prior_day_fills(self):
+        state = {"orders": [simulated_record("OLD", date="2026-10-16", max_loss=150)]}
+        portfolio = {
+            "market": "NSE", "currency": "INR", "initial_capital": 1000, "cash": 999,
+            "transactions": [_transaction("2026-10-16", "OLD", "buy", 1, 1)],
+            "positions": [{"ticker": "OLD", "shares": 1, "lots": [
+                {"date": "2026-10-16", "shares": 1, "cost": 1},
+            ]}],
+        }
+        result = check.check([custom_order("NSECO")],
+                             {"max_daily_loss_inr": 3, "max_trades_per_day": 1,
+                              "max_orders_per_day": 1},
+                             portfolio=portfolio, state=state, prices={"NSECO": 80}, now=NOW)
+        self.assertEqual(result["results"][0]["verdict"], "PASS")
+        self.assertEqual(result["today"]["simulated_orders"], 0)
+        self.assertEqual(result["today"]["entries_simulated"], 0)
+        self.assertEqual(result["today"]["loss_at_risk_inr"], 0)
 
-    def test_format_asset_and_short_still_apply_to_a_sell(self):
-        res = check.check([dict(self.SELL, type="limit")], cfg(), portfolio=self.PF, now=at(NOW))
-        self.assertIn("needs a limit_price", reasons(res))
-        res = check.check([dict(self.SELL, qty="9")], cfg(), portfolio=self.PF, now=at(NOW))
-        self.assertIn("short: selling more TSLA than you hold (8 shares)", reasons(res))
-        res = check.check([self.SELL], cfg(), now=at(NOW))
-        self.assertIn("record the fill first", reasons(res))
+    def test_declined_proposals_and_exits_do_not_count_as_new_entries(self):
+        state = {"orders": [
+            simulated_record("EXITED", date="2026-10-16"),
+            simulated_record("DECLINED", status="declined"),
+            simulated_record("EXITED", side="sell", kind="exit"),
+        ]}
+        portfolio = {
+            "market": "NSE", "currency": "INR", "initial_capital": 1000, "cash": 1000,
+            "transactions": [
+                _transaction("2026-10-16", "EXITED", "buy", 1, 1),
+                _transaction(TODAY, "EXITED", "sell", 1, 1),
+            ],
+            "positions": [],
+        }
+        result = check.check([custom_order("NSECO")], {"max_trades_per_day": 1},
+                             portfolio=portfolio,
+                             state=state, prices={"NSECO": 80}, now=NOW)
+        self.assertEqual(result["results"][0]["verdict"], "PASS")
+        self.assertEqual(result["today"]["simulated_orders"], 1)
+        self.assertEqual(result["today"]["entries_simulated"], 0)
 
-    def test_buy_then_sell_in_one_batch(self):
-        res = check.check([tsla(), self.SELL], cfg(), now=at(NOW))
-        self.assertEqual(verdicts(res), ["PASS", "PASS"])
-        self.assertEqual(res["results"][1]["kind"], "exit")
+    def test_sequential_exit_releases_cash_for_a_later_entry(self):
+        portfolio = {
+            "market": "NSE", "currency": "INR", "initial_capital": 1000,
+            "cash": 50,
+            "transactions": [_transaction(TODAY, "OLD", "buy", 5, 190)],
+            "positions": [{"ticker": "OLD", "shares": 5, "lots": [
+                {"date": TODAY, "shares": 5, "cost": 950},
+            ]}],
+        }
+        exit_order = equity_order(
+            symbol="OLD", side="sell", qty="5", order_class=None,
+            stop_loss_price=None, take_profit_price=None, plan={},
+        )
+        buy_order = custom_order("NEW", qty="8")
+        result = check.check([exit_order, buy_order], {}, portfolio=portfolio,
+                             prices={"OLD": 200, "NEW": 80}, now=NOW)
+        self.assertEqual([r["verdict"] for r in result["results"]], ["PASS", "PASS"])
+        self.assertEqual([r["kind"] for r in result["results"]], ["exit", "entry"])
+        self.assertEqual(result["cash_after"], 410)
 
-
-class V1Checks(unittest.TestCase):
-    """v1's long-term checks still hold (day-trade checks off)."""
-
-    def one(self, order, **over):
-        return check.check([order], v1(**over), prices=PRICES, today=V1_TODAY)["results"][0]
-
-    def test_the_five_buys_pass_on_a_fresh_5000_paper_account(self):
-        res = check.check(v1_orders(), v1(), today=V1_TODAY)
-        self.assertEqual(verdicts(res), ["PASS"] * 5)
-        self.assertEqual(res["cash_after"], 500)
-        self.assertEqual(res["results"][0]["value_usd"], 1250)
-        self.assertEqual(res["results"][0]["amount"], "$1,250")
-
-    def test_a_sixth_buy_is_blocked_three_ways(self):
-        res = check.check(v1_orders() + [buy("AAPL", 100)], v1(), today=V1_TODAY)
-        self.assertEqual(verdicts(res), ["PASS"] * 5 + ["BLOCK"])
-        why = reasons(res, 5)
-        self.assertIn("cash:", why)
-        self.assertIn("position:", why)
-        self.assertIn("duplicate:", why)
-
-    def test_the_v2_config_blocks_buys_without_a_stop(self):
-        res = check.check(v1_orders(), cfg(), now=at(NOW))
-        self.assertEqual(verdicts(res)[0], "BLOCK")
-        self.assertIn("stop: no stop", reasons(res))
-
-    def test_max_and_min_order(self):
-        self.assertIn("over your $2,000 max order", " ".join(self.one(buy("KO", 2500), max_position_pct=100)["reasons"]))
-        self.assertIn("under your $5 minimum", " ".join(self.one(buy("KO", 2))["reasons"]))
-
-    def test_blocked_list(self):
-        r = self.one(buy("KO", 100), blocked=["KO"])
-        self.assertEqual(r["verdict"], "BLOCK")
-        self.assertIn("blocked list", r["reasons"][0])
-
-    def test_options_off_unless_allowed(self):
-        opt = {"symbol": "BE270617C00100000", "side": "buy", "qty": "1", "type": "limit",
-               "limit_price": "12.50", "time_in_force": "day"}
-        r = self.one(opt)
-        self.assertEqual(r["verdict"], "BLOCK")
-        self.assertIn("option", " ".join(r["reasons"]))
-        r = self.one(opt, allow_options=True)
-        self.assertEqual(r["verdict"], "PASS")
-        self.assertTrue(r["warnings"])
-
-    def test_crypto_and_junk_symbols(self):
-        crypto = {"symbol": "BTC/USD", "side": "buy", "notional": "50", "type": "market", "time_in_force": "day"}
-        self.assertIn("stocks and ETFs only", " ".join(self.one(crypto)["reasons"]))
-
-    def test_format_rules(self):
-        both = dict(buy("KO", 100), qty="1")
-        self.assertIn("exactly one of qty or notional", " ".join(self.one(both)["reasons"]))
-        lim = dict(buy("KO", 100), type="limit", limit_price="90")
-        self.assertIn("market order with time_in_force day", " ".join(self.one(lim)["reasons"]))
-        nolimit = {"symbol": "KO", "side": "buy", "qty": "1", "type": "limit", "time_in_force": "day"}
-        self.assertIn("needs a limit_price", " ".join(self.one(nolimit)["reasons"]))
-        bad = {"symbol": "KO", "side": "hold", "notional": "100"}
-        self.assertIn("side must be buy or sell", " ".join(self.one(bad)["reasons"]))
-
-    def test_numbers_should_be_strings(self):
-        r = self.one({"symbol": "KO", "side": "buy", "notional": 100, "type": "market", "time_in_force": "day"})
-        self.assertEqual(r["verdict"], "PASS")
-        self.assertIn("as a string", r["warnings"][0])
-
-    def test_share_orders_need_a_price(self):
-        q = {"symbol": "ZZZZ", "side": "buy", "qty": "2", "type": "market", "time_in_force": "day"}
-        self.assertIn("no price for ZZZZ", " ".join(self.one(q)["reasons"]))
-        q["symbol"] = "KO"
-        r = self.one(q)
-        self.assertEqual(r["verdict"], "PASS")
-        self.assertAlmostEqual(r["value_usd"], 180.22)
-
-    def test_margin(self):
-        r = check.check([buy("KO", 1500)], v1(cash_buffer_pct=0, max_position_pct=100),
-                        portfolio={"cash": 1000, "positions": []}, today=V1_TODAY)["results"][0]
-        self.assertIn("margin", " ".join(r["reasons"]))
-
-    PF = {"cash": 500.0, "positions": [{"ticker": "KO", "shares": 7.8571,
-                                         "lots": [{"date": "2026-10-13", "shares": 7.8571, "cost": 708.0}]}]}
-
-    def test_short_sales_are_blocked(self):
-        sell = {"symbol": "KO", "side": "sell", "qty": "10", "type": "market", "time_in_force": "day"}
-        r = check.check([sell], v1(), portfolio=self.PF, prices=PRICES, today=V1_TODAY)["results"][0]
-        self.assertIn("short:", " ".join(r["reasons"]))
-        sell["qty"] = "3"
-        r = check.check([sell], v1(), portfolio=self.PF, prices=PRICES, today=V1_TODAY)["results"][0]
-        self.assertEqual(r["verdict"], "PASS")
-
-    def test_a_sell_frees_cash_for_a_later_buy(self):
-        orders = [{"symbol": "KO", "side": "sell", "qty": "5", "type": "market", "time_in_force": "day"},
-                  buy("BAC", 450)]
-        res = check.check(orders, v1(max_position_pct=100), portfolio=self.PF, prices=PRICES, today=V1_TODAY)
-        self.assertEqual(verdicts(res), ["PASS", "PASS"])
-        res = check.check([buy("BAC", 450)], v1(max_position_pct=100), portfolio=self.PF, prices=PRICES,
-                          today=V1_TODAY)
-        self.assertEqual(verdicts(res), ["BLOCK"])
-
-    def test_daily_limit_and_already_placed_today(self):
-        st = {"orders": [{"symbol": "T%d" % i, "side": "buy", "status": "placed", "at": V1_TODAY + "T10:00:00"}
-                         for i in range(10)]}
-        res = check.check([buy("KO", 100)], v1(), state=st, today=V1_TODAY)
-        self.assertIn("daily limit", reasons(res))
-        res = check.check([buy("KO", 100)], v1(), state=st, today="2026-10-14")
-        self.assertEqual(verdicts(res), ["PASS"])
-        ko = {"orders": [{"symbol": "KO", "side": "buy", "status": "placed", "at": V1_TODAY + "T10:00:00"}]}
-        res = check.check([buy("KO", 100)], v1(), state=ko, today=V1_TODAY)
-        self.assertIn("already placed today", reasons(res))
-        declined = {"orders": [{"symbol": "KO", "side": "buy", "status": "declined", "at": V1_TODAY + "T10:00:00"}]}
-        self.assertEqual(verdicts(check.check([buy("KO", 100)], v1(), state=declined, today=V1_TODAY)), ["PASS"])
-
-    def test_live_account_warns(self):
-        res = check.check([buy("KO", 100)], v1(paper=False), today=V1_TODAY)
-        self.assertIn("LIVE", res["warnings"][0])
-
-
-class Cli(unittest.TestCase):
-    def test_prices_file_freshness(self):
-        with tempfile.TemporaryDirectory() as d:
-            pp = os.path.join(d, "prices.json")
-            with open(pp, "w") as fh:
-                json.dump({"as_of": "2026-10-19T14:55:00Z", "prices": {"TSLA": 366.475},
-                           "detail": {"TSLA": {"time": "2026-10-19T14:52:13Z", "fetched": "2026-10-19T14:55:00Z"}}},
-                          fh)
-            none = os.path.join(d, "none")
-            base = ["--orders", TSLA_PATH, "--config", CFG_PATH, "--portfolio", none, "--prices", pp,
-                    "--state", none, "--no-write"]
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                self.assertEqual(check.main(base + ["--now", "2026-10-19 10:55"]), 1)
-            self.assertIn("8 shares x 8.16 risk a share = $65.28", buf.getvalue())
-            with redirect_stdout(io.StringIO()):
-                self.assertEqual(check.main(base + ["--now", "2026-10-19 11:30"]), 0)
-
-    def test_v1_orders_with_a_v1_config_file(self):
-        with tempfile.TemporaryDirectory() as d:
-            c = os.path.join(d, "config.json")
-            with open(c, "w") as fh:
-                json.dump(v1(), fh)
-            none = os.path.join(d, "none")
-            out = os.path.join(d, "state", "risk.json")
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                code = check.main(["--orders", V1_ORDERS_PATH, "--config", c, "--portfolio", none, "--prices", none,
-                                   "--state", none, "--today", V1_TODAY, "--out", out])
-            self.assertEqual(code, 0)
-            self.assertIn("5 passed, 0 blocked", buf.getvalue())
-            with open(out) as fh:
-                rec = json.load(fh)
-            self.assertEqual(rec["date"], V1_TODAY)
-            self.assertTrue(all(len(r["fingerprint"]) == 16 for r in rec["results"]))
-            bad = os.path.join(d, "orders.json")
-            with open(bad, "w") as fh:
-                json.dump({"orders": v1_orders() + [buy("AAPL", 100)]}, fh)
-            with redirect_stdout(io.StringIO()):
-                code = check.main(["--orders", bad, "--config", c, "--portfolio", none, "--prices", none,
-                                   "--state", none, "--today", V1_TODAY, "--no-write"])
-            self.assertEqual(code, 1)
-
-    def test_errors_are_one_line(self):
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(check.main(["--orders", "/nonexistent.json", "--no-write"]), 1)
-        self.assertIn("no orders file", err.getvalue())
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(check.main(["--orders", TSLA_PATH, "--now", "noon", "--no-write"]), 1)
-        self.assertIn("--now wants", err.getvalue())
-        self.assertNotIn("Traceback", err.getvalue())
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(check.main(["--orders", TSLA_PATH, "--today", "monday", "--no-write"]), 1)
-        self.assertIn("--today wants", err.getvalue())
+    def test_only_simulated_holdings_allow_partial_exits_and_prevent_shorts(self):
+        portfolio = {
+            "market": "NSE", "currency": "INR", "initial_capital": 1000,
+            "cash": 670,
+            "transactions": [
+                _transaction(TODAY, "NSECO", "buy", 2, 60, 0),
+                _transaction(TODAY, "NSECO", "buy", 3, 70, 1),
+            ],
+            "positions": [{"ticker": "NSECO", "shares": 5, "lots": [
+                {"date": TODAY, "shares": 2, "cost": 120},
+                {"date": TODAY, "shares": 3, "cost": 210},
+            ]}],
+        }
+        def exit_order(qty):
+            return equity_order(symbol="NSECO", side="sell", qty=str(qty), order_class=None,
+                                stop_loss_price=None, take_profit_price=None, plan={})
+        result = check.check([exit_order(2), exit_order(2), exit_order(2)], {},
+                             portfolio=portfolio, prices={"NSECO": 80}, now=NOW)
+        self.assertEqual([r["kind"] for r in result["results"]], ["exit", "exit", "entry"])
+        self.assertEqual([r["verdict"] for r in result["results"]], ["PASS", "PASS", "BLOCK"])
+        self.assertEqual(result["cash_after"], 990)
+        self.assertIn("short:", " ".join(result["results"][2]["reasons"]))
 
 
 if __name__ == "__main__":

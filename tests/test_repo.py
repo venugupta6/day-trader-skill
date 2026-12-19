@@ -9,8 +9,7 @@ from _load import ROOT
 SKILLS = ["trader-scanner", "trader-news", "trader-entry", "trader-exit", "trader-timemachine",
           "trader-risk", "trader-budget", "trader-broker", "trader-alerts", "trader-analyst",
           "trader-pelosi"]
-ABOUT = ("11 Claude skills for day trading: scan thousands of charts, track breaking news, time every "
-         "entry and exit, and replay every outcome before you risk a dollar.")
+ABOUT = "NSE-only paper-trading foundation with a validated INR profile and IST session utilities."
 # skills on the way to an order carry the safety block
 ORDER_PATH = ["trader-scanner", "trader-entry", "trader-exit", "trader-timemachine", "trader-budget",
               "trader-pelosi", "trader-risk", "trader-broker", "trader-alerts"]
@@ -38,9 +37,10 @@ class Repo(unittest.TestCase):
                        if os.path.isfile(os.path.join(ROOT, d, "SKILL.md")))
         self.assertEqual(found, sorted(SKILLS))
 
-    def test_root_matches_the_reel(self):
-        root = sorted(d for d in os.listdir(ROOT) if not d.startswith(".git"))
-        self.assertEqual(root, sorted([".claude-plugin", "LICENSE", "README.md", "tests"] + SKILLS))
+    def test_root_contains_the_skills_and_nse_profile(self):
+        root = sorted(d for d in os.listdir(ROOT) if not d.startswith(".git") and d != "__pycache__")
+        self.assertEqual(root, sorted([".claude-plugin", "LICENSE", "README.md", "tests",
+                                       "trader-market.example.json", "trader_market.py"] + SKILLS))
 
     def test_frontmatter_name_and_description(self):
         for s in SKILLS:
@@ -72,10 +72,8 @@ class Repo(unittest.TestCase):
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as fh:
             readme = " ".join(fh.read().split())
         self.assertTrue(readme.startswith("# The Day Trader skill"))
-        for line in (ABOUT,
-                     "https://github.com/Jakeschincariol/day-trader-skill install skill",
-                     "/plugin marketplace add Jakeschincariol/day-trader-skill",
-                     "/plugin install day-trader-skill@day-trader-skill",
+        for line in ("NSE-only paper-trading project", "Phase 1 establishes the market profile",
+                     "₹1,000 starting capital", "Asia/Kolkata", "## Skills",
                      "## Fine print"):
             self.assertIn(line, readme)
         for s in SKILLS:
@@ -121,18 +119,31 @@ class Repo(unittest.TestCase):
     def test_day_trading_limits_ship_in_the_example_config(self):
         with open(os.path.join(ROOT, "trader-budget", "config.example.json")) as fh:
             cfg = json.load(fh)
-        for k in ("max_loss_per_trade_usd", "max_daily_loss_usd", "max_trades_per_day",
+        for k in ("initial_paper_capital", "currency", "max_loss_per_trade_inr",
+                  "max_daily_loss_inr", "max_trades_per_day",
                   "min_reward_risk", "require_stop", "no_entries_after", "flat_by"):
             self.assertIn(k, cfg, k)
         self.assertIs(cfg["require_stop"], True)
         self.assertIs(cfg.get("allow_short", False), False)
         self.assertIs(cfg.get("allow_margin", False), False)
+        self.assertEqual(cfg["initial_paper_capital"], 1000)
+        self.assertEqual(cfg["currency"], "INR")
 
     def test_paper_trading_is_the_default(self):
         with open(os.path.join(ROOT, "trader-budget", "config.example.json")) as fh:
             cfg = json.load(fh)
-        self.assertIs(cfg["paper"], True)
+        self.assertIs(cfg["paper_trading_enabled"], True)
+        self.assertIs(cfg["live_trading_enabled"], False)
         self.assertIs(cfg.get("allow_options", False), False)
+
+    def test_broker_skill_has_no_external_execution_instruction(self):
+        paths = [os.path.join(ROOT, skill, "SKILL.md") for skill in SKILLS]
+        for path in paths:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read().lower()
+            for forbidden in ("place_stock_order", "alpaca-mcp-server", "claude_desktop_config",
+                              "interactive brokers", "user clicked allow once", "get_open_position"):
+                self.assertNotIn(forbidden.lower(), text, os.path.relpath(path, ROOT))
 
 
 if __name__ == "__main__":

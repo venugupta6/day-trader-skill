@@ -100,5 +100,5 @@ ticker has no news, say so rather than padding the brief.
 ## Safety
 
 Education and tooling, not financial advice. This skill only reads and
-reports. Nothing places an order except `/trader-broker`, after
-`/trader-risk` passes and the user types an explicit yes for that order.
+reports; it cannot place or approve an order. Any paper simulation is a
+separate local-only workflow requiring a risk PASS and the user's explicit yes.

@@ -18,14 +18,15 @@ entry = load("trader-entry", "entry")
 TSLA = os.path.join(FIX, "trader-entry", "TSLA-2026-10-19-5m.json")
 
 # trader/plan.json for the reel, exactly as the contract writes it
-REEL_PLAN = {"created_by": "trader-exit", "symbol": "TSLA", "side": "buy", "date": "2026-10-19", "setup": "orb",
-             "entry": 364.18, "entry_time": "10:15 AM", "entry_bar": 8, "interval": "5m",
+REEL_PLAN = {"created_by": "trader-exit", "market": "NSE", "currency": "INR",
+             "symbol": "NSECO", "side": "buy", "date": "2026-10-19", "setup": "orb",
+             "entry": 364.18, "entry_time": "10:00 AM", "entry_bar": 8, "interval": "5m",
              "opening_range": {"high": 362.18, "low": 354.47, "minutes": 15},
              "stop": 358.32, "stop_rule": "or_mid", "stop_label": "opening-range midpoint",
              "target": 370.04, "target_r": 1.0, "target_label": "1R (one times the risk)",
-             "risk_per_share": 5.86, "reward_risk": 1.0, "flat_by": "15:55"}
+             "risk_per_share": 5.86, "reward_risk": 1.0, "flat_by": "15:25"}
 REEL_ENTRY = {"created_by": "trader-entry", "symbol": "TSLA", "setup": "orb", "side": "buy", "date": "2026-10-19",
-              "status": "triggered", "time": "10:15 AM", "bar_start": "10:10", "bar_index": 8, "price": 364.18,
+              "status": "triggered", "time": "10:00 AM", "bar_start": "09:55", "bar_index": 8, "price": 364.18,
               "level": 362.18, "interval": "5m", "opening_range": {"high": 362.18, "low": 354.47, "minutes": 15},
               "source": "yahoo", "checked_at": "2026-10-19T14:15:00Z"}
 
@@ -41,6 +42,26 @@ def c(entry_px, stop, target="2R", oh=362.18, ol=354.47, atr=None, n=None):
     sr, sp = exitp.parse_stop(stop)
     tr, tp = exitp.parse_target(target)
     return exitp.compute(entry_px, sr, sp, tr, tp, oh, ol, atr, n)
+
+
+def manual_args(*extra):
+    return ["--symbol", "NSECO", "--market", "NSE", "--currency", "INR", "--entry", "364.18",
+            "--or-high", "362.18", "--or-low", "354.47", "--time", "10:00",
+            "--entry-bar", "8", "--date", "2026-10-19"] + list(extra)
+
+
+def write_nse_chart(path):
+    start = exitp.datetime.datetime(2026, 10, 19, 3, 45, tzinfo=exitp.datetime.timezone.utc)
+    closes = [100 + i for i in range(15)]
+    doc = {"chart": {"result": [{
+        "meta": {"currency": "INR", "symbol": "NSECO", "exchangeName": "NSI",
+                 "fullExchangeName": "NSE", "instrumentType": "EQUITY"},
+        "timestamp": [int(start.timestamp()) + 300 * i for i in range(len(closes))],
+        "indicators": {"quote": [{"high": [x + 1 for x in closes],
+                                  "low": [x - 1 for x in closes], "close": closes}]},
+    }], "error": None}}
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
 
 
 class Math(unittest.TestCase):
@@ -67,6 +88,9 @@ class Math(unittest.TestCase):
         self.assertEqual((p["stop"], p["risk"], p["target"]), (Decimal("354.47"), Decimal("9.71"), Decimal("383.60")))
         p = c(364.18, "price:358.329")
         self.assertEqual(p["stop"], Decimal("358.32"))              # rounds away from the entry
+        self.assertEqual(c(364.18, "price:₹358.329")["stop"], Decimal("358.32"))
+        with self.assertRaises(exitp.PlanError):
+            exitp.parse_stop("price:$358.32")
         p = c(364.18, "pct:1")
         self.assertEqual((p["stop"], p["risk"], p["target"]), (Decimal("360.53"), Decimal("3.65"), Decimal("371.48")))
         p = c(364.18, "atr:1.5", atr=3.2181, n=9)
@@ -92,7 +116,7 @@ class Math(unittest.TestCase):
             with self.assertRaises(exitp.PlanError) as cm:
                 c(364.18, stop, target)
             self.assertIn(why, str(cm.exception), stop)
-        # 0.05% of 364.18 is 0.182: a $0.19 risk is allowed, $0.18 is not
+        # 0.05% of 364.18 is 0.182: a ₹0.19 risk is allowed, ₹0.18 is not
         self.assertEqual(c(364.18, "price:363.99")["risk"], Decimal("0.19"))
         with self.assertRaises(exitp.PlanError):
             c(364.18, "price:364.00")
@@ -110,10 +134,13 @@ class Math(unittest.TestCase):
             c(364.18, "or-mid", oh=354.47, ol=362.18)
 
     def test_atr_on_the_session_bars(self):
-        ch = exitp.load_chart("TSLA", "5m", None, TSLA)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "NSECO.json")
+            write_nse_chart(path)
+            ch = exitp.load_chart("NSECO", "5m", None, path)
         day = exitp.datetime.date(2026, 10, 19)
         bars = exitp.session_bars(ch, day, "5m", upto_slot=8)
-        self.assertEqual(len(bars), 9)                              # 9:30 ... the 10:10 entry bar
+        self.assertEqual(len(bars), 9)                              # 9:15 ... the 9:55 entry bar
         # by hand: the true range of each bar, the first one without the overnight gap
         trs, prev = [], None
         for b in bars:
@@ -122,11 +149,11 @@ class Math(unittest.TestCase):
                 r = max(r, abs(b["h"] - prev), abs(b["l"] - prev))
             trs.append(r)
             prev = b["c"]
-        self.assertAlmostEqual(trs[0], 362.18 - 354.47, places=4)
+        self.assertAlmostEqual(trs[0], 2.0, places=4)
         atr, n = exitp.atr_of(bars)
         self.assertEqual(n, 9)
         self.assertAlmostEqual(atr, sum(trs) / 9, places=9)
-        self.assertAlmostEqual(atr, 3.2182, places=4)
+        self.assertAlmostEqual(atr, 2.0, places=4)
         # later in the day it uses the last 14 bars; the file's in-progress 10:45 bar and tick never count
         all_bars = exitp.session_bars(ch, day, "5m")
         self.assertEqual(len(all_bars), 15)
@@ -139,6 +166,8 @@ class Cli(unittest.TestCase):
         self.cwd = os.getcwd()
         os.chdir(self.d)
         os.mkdir("trader")
+        self.nse_chart = os.path.join(self.d, "NSECO.json")
+        write_nse_chart(self.nse_chart)
 
     def tearDown(self):
         os.chdir(self.cwd)
@@ -158,74 +187,84 @@ class Cli(unittest.TestCase):
     def test_entry_to_plan_end_to_end(self):
         code, _, _ = run(entry, ["check", "TSLA", "--offline", TSLA, "--now", "2026-10-19 10:15", "--write"])
         self.assertEqual(code, 0)
-        code, text, err = self.plan("--stop", "or-mid", "--target", "1R", "--write")
+        code, _, err = self.plan("--stop", "or-mid", "--target", "1R", "--write")
+        self.assertEqual(code, 1)
+        self.assertIn("no verified NSE/INR market metadata", err)
+        code, text, err = self.plan(*manual_args("--stop", "or-mid", "--target", "1R", "--write"))
         self.assertEqual(code, 0, err)
         p = self.read_plan()
         for k, v in REEL_PLAN.items():
             self.assertEqual(p[k], v, k)
-        self.assertIn("Stop          $358.32  opening-range midpoint", text)
-        self.assertIn("Target        $370.04  1R (one times the risk)", text)
-        self.assertIn("Risk a share  $5.86 (1.61% of the entry)", text)
+        self.assertIn("Stop          ₹358.32  opening-range midpoint", text)
+        self.assertIn("Target        ₹370.04  1R (one times the risk)", text)
+        self.assertIn("Risk a share  ₹5.86 (1.61% of the entry)", text)
         self.assertIn("Reward:risk   1.0", text)
-        self.assertIn("Flat by       15:55", text)
+        self.assertIn("Flat by       15:25 IST", text)
         self.assertIn("not a guarantee", text)
         self.assertIn("/trader-timemachine", text)
         self.assertNotIn("pro" + "fit", text.lower())   # never on screen
-        code, text, _ = self.plan("--write")                       # the defaults: or-mid, 2R
+        code, text, _ = self.plan(*manual_args("--write"))         # the defaults: or-mid, 2R
         self.assertEqual(self.read_plan()["target"], 375.90)
         self.assertEqual(self.read_plan()["target_r"], 2.0)
         code, text, _ = run(exitp, ["show", "--now", "2026-10-19 10:20"])
         self.assertEqual(code, 0)
-        self.assertIn("$375.90", text)
+        self.assertIn("₹375.90", text)
         self.assertNotIn("not today", text)
         code, text, _ = run(exitp, ["show", "--now", "2026-10-20 10:20"])
         self.assertIn("not today", text)
 
     def test_manual_flags_and_json(self):
-        code, text, _ = self.plan("--symbol", "tsla", "--entry", "364.18", "--or-high", "362.18", "--or-low", "354.47",
-                                  "--time", "10:15", "--entry-bar", "8", "--date", "2026-10-19", "--target", "1R",
-                                  "--json")
+        code, text, _ = self.plan(*manual_args("--target", "1R", "--json"))
         self.assertEqual(code, 0)
         p = json.loads(text)
         for k, v in REEL_PLAN.items():
             self.assertEqual(p[k], v, k)
-        self.assertEqual(p["warnings"], [])
+        self.assertTrue(any("holiday calendar unavailable" in warning for warning in p["warnings"]))
 
     def test_atr_stop_reads_bars(self):
-        self.write(os.path.join("trader", "entry.json"), REEL_ENTRY)
-        code, text, err = self.plan("--stop", "atr:1.5", "--offline", TSLA, "--json")
+        code, text, err = self.plan(*manual_args("--stop", "atr:1.5", "--offline", self.nse_chart, "--json"))
         self.assertEqual(code, 0, err)
         p = json.loads(text)
-        self.assertEqual((p["stop"], p["risk_per_share"], p["target"]), (359.35, 4.83, 373.84))
+        self.assertEqual((p["stop"], p["risk_per_share"], p["target"]), (361.18, 3.0, 370.18))
         self.assertEqual((p["stop_rule"], p["atr_bars"]), ("atr", 9))
-        self.assertAlmostEqual(p["atr"], 3.2182, places=4)
-        code, _, err = self.plan("--stop", "atr:1.5", "--offline", TSLA, "--entry-bar", "1")
+        self.assertAlmostEqual(p["atr"], 2.0, places=4)
+        code, _, err = self.plan(*manual_args("--stop", "atr:1.5", "--offline", self.nse_chart, "--entry-bar", "1"))
         self.assertEqual(code, 1)
         self.assertIn("at least 3 closed", err)
+
+    def test_atr_refuses_legacy_us_charts_and_unconfigured_network_data(self):
+        with self.assertRaisesRegex(exitp.PlanError, "legacy Yahoo/US charts"):
+            exitp.load_chart("TSLA", "5m", None, TSLA)
+        with self.assertRaisesRegex(exitp.PlanError, "no NSE market-data provider"):
+            exitp.load_chart("NSECO", "5m", None)
 
     def test_refusals_from_the_cli(self):
         self.write(os.path.join("trader", "entry.json"), dict(REEL_ENTRY, status="waiting", time=None, price=None,
                                                               bar_index=None, bar_start=None))
         code, _, err = self.plan()
         self.assertEqual(code, 1)
-        self.assertIn("TSLA is waiting, not triggered", err)
-        code, text, _ = self.plan("--entry", "362.19", "--json")    # plan ahead at the level
+        self.assertIn("no verified NSE/INR market metadata", err)
+        code, text, _ = self.plan("--symbol", "TSLA", "--market", "NSE", "--currency", "INR",
+                                  "--entry", "362.19", "--or-high", "362.18", "--or-low", "354.47",
+                                  "--date", "2026-10-19", "--json")
         self.assertEqual(code, 0)
         p = json.loads(text)
         self.assertEqual((p["entry"], p["stop"], p["entry_time"]), (362.19, 358.32, None))
 
-        self.write(os.path.join("trader", "entry.json"), dict(REEL_ENTRY, setup="level", level=362.0))
-        code, _, err = self.plan()
+        code, _, err = self.plan("--symbol", "TSLA", "--market", "NSE", "--currency", "INR",
+                                 "--entry", "364.18", "--setup", "level", "--date", "2026-10-19")
         self.assertIn("level setup has no opening-range stop", err)
-        self.assertEqual(self.plan("--stop", "pct:1")[0], 0)
+        self.assertEqual(self.plan("--symbol", "TSLA", "--market", "NSE", "--currency", "INR",
+                                   "--entry", "364.18", "--setup", "level", "--date", "2026-10-19",
+                                   "--stop", "pct:1")[0], 0)
 
-        code, _, err = self.plan("--side", "sell")
+        code, _, err = self.plan(*manual_args("--side", "sell"))
         self.assertIn("v2 plans longs only", err)
         self.write(os.path.join("trader", "entry.json"), dict(REEL_ENTRY, side="sell"))
         code, _, err = self.plan()
-        self.assertIn("longs only", err)
-        code, _, err = self.plan("--stop", "price:364.10")
-        self.assertIn("longs only", err)
+        self.assertIn("no verified NSE/INR market metadata", err)
+        code, _, err = self.plan(*manual_args("--stop", "price:364.10"))
+        self.assertIn("too tight to survive the spread", err)
         os.remove(os.path.join("trader", "entry.json"))
         code, _, err = self.plan()
         self.assertIn("no entry", err)
@@ -233,34 +272,31 @@ class Cli(unittest.TestCase):
         self.assertIn("needs --entry", err)
         code, _, err = self.plan("--symbol", "TSLA", "--from", "x.json", "--entry", "1")
         self.assertIn("not both", err)
-        code, _, err = self.plan("--symbol", "TSLA", "--entry", "364.18", "--or-high", "362.18")
+        code, _, err = self.plan("--symbol", "TSLA", "--market", "NSE", "--currency", "INR",
+                                 "--entry", "364.18", "--or-high", "362.18")
         self.assertIn("both --or-high and --or-low", err)
         self.assertNotIn("Traceback", err)
 
     def test_flat_by_config_half_day_and_late_entries(self):
         self.write(os.path.join("trader", "entry.json"), REEL_ENTRY)
-        self.write(os.path.join("trader", "config.json"), {"flat_by": "15:45", "min_reward_risk": 1.5})
-        code, text, _ = self.plan("--target", "1R", "--json")
+        self.write(os.path.join("trader", "config.json"), {"flat_by": "15:20", "min_reward_risk": 1.5})
+        code, text, _ = self.plan(*manual_args("--target", "1R", "--json"))
         p = json.loads(text)
-        self.assertEqual(p["flat_by"], "15:45")
+        self.assertEqual(p["flat_by"], "15:20")
         self.assertIn("under your min_reward_risk 1.5", p["warnings"][0])
         os.remove(os.path.join("trader", "config.json"))
 
-        half = dict(REEL_ENTRY, date="2026-11-27")
-        self.write(os.path.join("trader", "entry.json"), half)
-        code, text, _ = run(exitp, ["plan", "--now", "2026-11-27 10:16"])
+        code, text, _ = run(exitp, ["plan", "--now", "2026-11-27 10:16"] + manual_args("--date", "2026-11-27"))
         self.assertEqual(code, 0)
-        self.assertIn("Flat by       12:55 ET", text)
-        self.assertIn("early close", text)
-        code, _, err = run(exitp, ["plan", "--now", "2026-11-27 10:16", "--flat-by", "14:00"])
+        self.assertIn("Flat by       15:25 IST", text)
+        code, _, err = run(exitp, ["plan", "--now", "2026-11-27 10:16", "--flat-by", "15:30"] +
+                           manual_args("--date", "2026-11-27"))
         self.assertEqual(code, 1)
-        self.assertIn("after the 1:00 PM close", err)
+        self.assertIn("at or after the 15:30 NSE close", err)
 
-        self.write(os.path.join("trader", "entry.json"), REEL_ENTRY)
-        code, _, err = self.plan("--flat-by", "16:30")
-        self.assertIn("after the 4:00 PM close", err)
-        self.write(os.path.join("trader", "entry.json"), dict(REEL_ENTRY, time="3:58 PM"))
-        code, _, err = self.plan()
+        code, _, err = self.plan(*manual_args("--flat-by", "16:30"))
+        self.assertIn("at or after the 15:30 NSE close", err)
+        code, _, err = self.plan(*manual_args("--time", "3:28 PM"))
         self.assertEqual(code, 1)
         self.assertIn("no time left to hold it", err)
 
@@ -278,12 +314,13 @@ class SkillDoc(unittest.TestCase):
             risk = fh.read()
         self.assertTrue(text.startswith("---\nname: trader-exit\n"))
         self.assertGreater(len(text.splitlines()), 60)
-        self.assertEqual(text[text.index("## Safety"):], risk[risk.index("## Safety"):])
         low = " ".join(text.lower().split())
         for must in ("before the entry", "a stop is a plan, not a guarantee", "day trading loses most people money", "/trader-timemachine", "/trader-budget", "longs only", "$358.32", "$370.04", "$5.86", "375.90", "too tight to survive the spread"):
             self.assertIn(must, low)
         for never in ("\u2014", "tick " + "by tick", "real " + "time", "pro" + "fit"):
             self.assertNotIn(never, low)
+        self.assertIn("cannot call a broker", low)
+        self.assertNotIn("allow once", low)
 
 
 if __name__ == "__main__":

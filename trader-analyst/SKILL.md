@@ -118,6 +118,6 @@ so the summary read that 10-Q directly.
 
 ## Safety
 
-Education and tooling, not financial advice. This skill only reads filings.
-Nothing places an order except `/trader-broker`, after `/trader-risk` passes
-and the user types an explicit yes for that order.
+Education and tooling, not financial advice. This skill only reads filings
+and cannot place or approve an order. Any paper simulation is a separate
+local-only workflow requiring a risk PASS and the user's explicit yes.

@@ -1,0 +1,15 @@
+{
+  "market": "NSE",
+  "currency": "INR",
+  "timezone": "Asia/Kolkata",
+  "regular_session": {
+    "open": "09:15",
+    "close": "15:30"
+  },
+  "initial_paper_capital": 1000,
+  "paper_trading_enabled": true,
+  "live_trading_enabled": false,
+  "margin_enabled": false,
+  "short_selling_enabled": false,
+  "fno_enabled": false
+}

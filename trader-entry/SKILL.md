@@ -17,6 +17,11 @@ argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m]"
 
 # trader-entry
 
+> **NSE Phase 1 status:** session checks use Asia/Kolkata and NSE regular
+> hours (09:15–15:30 IST), with a warning because the holiday calendar is
+> unavailable. Yahoo data and the US-symbol examples below are legacy and
+> have not been adapted or validated for NSE instruments.
+
 The Entry Timer turns a setup into one moment: the bar that confirms it. It
 reads bars, 1-minute or 5-minute, and waits for each one to finish. A price
 that pokes above the high in the middle of a bar is not an entry. A bar that
@@ -37,7 +42,7 @@ python3 "${CLAUDE_SKILL_DIR}/entry.py" watchlist                   # every hit i
 
 Other flags: `--or-minutes N` (default 15), `--json`, `--offline FILE` (a
 saved Yahoo chart JSON, `.json` or `.json.gz`, or a folder of
-`<TICKER>.json`), `--now "2026-10-19 10:15"` (New York time) to replay a day.
+`<TICKER>.json`), `--now "2026-10-19 10:15"` (IST) to replay a day.
 `watch` with `--now` or `--offline` runs on a simulated clock and replays the
 day bar by bar without waiting.
 
@@ -46,14 +51,14 @@ day bar by bar without waiting.
 | file | what |
 | --- | --- |
 | `trader/watchlist.json` | the scanner's hits (`hits[].symbol`), for `watchlist` |
-| `trader/config.json` | `no_entries_before` (09:45) and `no_entries_after` (15:30), New York time. Optional |
+| `trader/config.json` | `no_entries_before` (09:45) and `no_entries_after` (15:15), IST. Optional |
 | Yahoo chart API | today's bars, `range=1d&interval=5m` (or `1m`): free, unofficial, can lag |
 | `trader/entry.json` | with `check --write`, or when `watch` triggers: symbol, setup, status, time, bar, price, level, opening range |
 
 ## The rule
 
 - **Opening range (orb).** The high and low of the first 15 minutes: the
-  9:30, 9:35 and 9:40 five-minute bars, or fifteen 1-minute bars. The level
+  9:15, 9:20 and 9:25 five-minute bars, or fifteen 1-minute bars. The level
   to beat is the range high.
 - **Level.** A price you give, like a 20-day high from `/trader-scanner`.
 - **The trigger** is the first completed bar after the range that CLOSES
@@ -65,13 +70,14 @@ day bar by bar without waiting.
   plus 5 (or 1) minutes and Yahoo has caught up to that moment (it waits a
   minute at most). Yahoo's live tick, like 10:49:45, is never a bar.
 - **Volume, if you want it.** `--min-volume-x 1.5` also needs the trigger
-  bar's volume at 1.5 times the range bars' average. The 9:30 bar holds the
+  bar's volume at 1.5 times the range bars' average. The 9:15 bar holds the
   opening auction, so 1.0 is already strict.
-- **Time limits.** No entries before 9:45 or after 15:30 (config). On a 1:00
-  p.m. early close the cutoff moves up with the close, to 12:30.
+- **Time limits.** No entries before 09:45 or after 15:15 (config); the
+  regular NSE session closes at 15:30. NSE holidays and special sessions are
+  not modeled, so weekdays produce a calendar-unavailable warning.
 - **What it says.** Waiting (and how far the last close is from the level),
-  triggered, expired, or no data. Before 9:30: not open yet. Before 9:45: the
-  range is still forming. Weekends and NYSE holidays: the market is closed.
+  triggered, expired, or no data. Before 9:15: not open yet. Before 9:30: the
+  range is still forming. Weekends are closed; holiday status is unknown.
 
 ## Steps
 
@@ -85,28 +91,29 @@ day bar by bar without waiting.
    bar, and exits 0 on the trigger (it writes `trader/entry.json`) or 1 when
    the setup expires. Keep the computer awake while it watches: a sleeping
    laptop pauses it, and it catches up, late, when it wakes.
-4. When it triggers, say the time and the price, and that nothing was placed.
+4. When it triggers, say the IST time and the price, and that nothing was placed.
    If the trigger is more than a bar old, say that too: a late entry is a
    different trade.
-5. Hand off to `/trader-exit` to set the stop and the target BEFORE anything
-   is bought.
+5. Hand off to `/trader-exit` only for strategy review. Yahoo bars and legacy
+   US-symbol examples are not verified NSE prices; do not turn them into an
+   NSE paper proposal.
 
 ## Example: the reel
 
-TSLA, Monday 2026-10-19, 5-minute bars. The opening range is 354.47 to
-362.18. At 10:12 the 10:10 bar is still open, so it waits:
+Legacy TSLA fixture, Monday 2026-10-19, 5-minute bars. The opening range is
+354.47 to 362.18. At 09:57 the 09:55 bar is still open, so it waits:
 
 ```
-WAITING  last close $361.68 (10:05 bar), $0.50 under the range high $362.18 (-0.14%).
-The 10:10 bar is still forming ($364.18 so far, closes 10:15 AM); it does not count until it closes.
+WAITING  last close $361.68 (09:50 bar), $0.50 under the range high $362.18 (-0.14%).
+The 09:55 bar is still forming ($364.18 so far, closes 10:00 AM); it does not count until it closes.
 ```
 
 At 10:15 the bar has closed:
 
 ```
-TSLA  Mon 2026-10-19 10:15 ET  opening-range breakout (15-minute range) on 5-minute bars (Yahoo, free, can lag)
-Opening range 9:30-9:45: high $362.18, low $354.47 (3 of 3 bars).
-TRIGGERED 10:15 AM at $364.18: the 10:10 bar (bar 8) closed above the range high $362.18 (+0.55%).
+TSLA  Mon 2026-10-19 10:00 IST  opening-range breakout (15-minute range) on 5-minute bars (legacy Yahoo fixture)
+Opening range 9:15-9:30: high $362.18, low $354.47 (3 of 3 bars).
+TRIGGERED 10:00 AM at $364.18: the 09:55 bar (bar 8) closed above the range high $362.18 (+0.55%).
 This is the moment to get in, if you take the trade. Nothing was placed.
 Next: set the stop and target BEFORE you buy: /trader-exit (exit.py plan --from trader/entry.json).
 ```
@@ -130,15 +137,16 @@ and the trigger moves to 10:35 AM at 365.75 (the 10:30 bar, 7.98x).
 It never places an order, never sizes a position, never sets the stop (that
 is `/trader-exit`), never moves the level after the fact, and never counts a
 bar that has not closed. It never runs `/trader-broker` from a background
-watch: nobody is there to say yes.
+watch: nobody is there to say yes. Yahoo data and the legacy fixtures are not
+validated NSE quotes and must not be used to create or authorize an NSE paper
+proposal.
 
 ## Safety
 
-- Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.
-- Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
-- Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
-  passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
-  (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
-- Broker keys live in environment variables or the Claude Desktop config, never in the chat.
+- Education and tooling, not financial advice.
+- A PASS means only that the local paper proposal passed these checks.
+- Never edit a proposal or weaken a limit to make it pass.
+- Never imply that a paper simulation reached an exchange or broker.
+- Do not add a broker connector or invoke any external order-placement tool.
+- Live trading, margin, short selling, options, futures and F&O remain
+  disabled.

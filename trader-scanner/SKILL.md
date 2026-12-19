@@ -2,7 +2,9 @@
 name: trader-scanner
 description: >-
   Chart Scanner. Scans thousands of charts for setups: opening-range
-  breakouts, flags, oversold bounces. Builds the list of US-listed common
+  breakouts, flags, oversold bounces. Its NSE session clock is 09:15–15:30 IST,
+  but its current universe and quote adapters are legacy US-market sources and
+  are not usable for NSE scanning. Builds the list of US-listed common
   stocks, ordinary shares and ADRs from Nasdaq Trader's symbol directories,
   runs a pre-market scan of daily closes (20-day closing-high breakout, bull
   flag, reclaimed the 20-day average, oversold, oversold bounce) and an
@@ -17,6 +19,11 @@ argument-hint: "[universe | daily | orb] [--at HH:MM]"
 
 # trader-scanner
 
+> **NSE Phase 1 status:** timing uses IST and NSE regular hours (09:15–15:30).
+> NSE holiday data, an NSE instrument universe and NSE quote data are not
+> implemented. The Nasdaq/Yahoo sources and US-symbol examples below are
+> legacy fixtures, not a supported NSE scanner.
+
 The Chart Scanner is the first step of a day trade. It reads thousands of
 free charts and lists the ones that match a rule. That is all it does. A scan
 is a list of charts that match a rule, not a list of stocks to buy, and a
@@ -30,14 +37,14 @@ the scanner does not change that. It only saves you from flipping through
 python3 "${CLAUDE_SKILL_DIR}/scan.py" universe                       # -> trader/universe.txt
 python3 "${CLAUDE_SKILL_DIR}/scan.py" daily                          # before the open -> trader/watchlist.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" daily --symbols TSLA,NVDA,AMD  # or --watchlist FILE, --limit 200
-python3 "${CLAUDE_SKILL_DIR}/scan.py" orb                            # after 9:50 AM ET -> trader/watchlist.json
-python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --at 10:15                 # cut the clock at 10:15 AM ET
+python3 "${CLAUDE_SKILL_DIR}/scan.py" orb                            # after the 09:30 range closes (IST)
+python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --at 10:15                 # cut the clock at 10:15 IST
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --watchlist trader/watchlist.json --json
 ```
 
 Flags: `--min-price 5` and `--min-volume` (daily 1,000,000, orb 0),
 `--or-minutes 15`, `--max-confirm 200` (orb stage 2),
-`--now "2026-10-19 10:15"` (New York time) to pin the clock, `--offline PATH`
+`--now "2026-10-19 10:15"` (IST) to pin the clock, `--offline PATH`
 to read saved Yahoo files, `--no-write`, `--show N`, `--json`. Exit code 0
 when the scan found something, 1 when it found nothing or could not run (the
 reason is one plain line).
@@ -50,7 +57,7 @@ reason is one plain line).
 | `trader/watchlist.json` | written by `daily` and `orb`: `mode`, `as_of`, `universe`, `scanned`, `failed`, `hits[]`. trader-news and trader-entry read `hits[].symbol` |
 | `trader/config.json` | read by `orb`: `no_entries_after` (default 15:30) |
 
-## The universe
+## The legacy US universe
 
 `universe` downloads `nasdaqlisted.txt` and `otherlisted.txt` from
 nasdaqtrader.com/dynamic/SymDir and keeps a row when, in this order:
@@ -81,7 +88,11 @@ symbols take 298 requests. On Oct 20 2026 that took 145 seconds with the
 polite pause (0.3 s). Liquidity comes from the spark meta: last price at
 least `--min-price` and last session's volume at least `--min-volume`. Run it
 before the open or after the close: during the session the volume is the
-day's so far, and today's daily bar is left out until 4:00 PM.
+day's so far, and today's daily bar is left out until 15:30 IST.
+
+This Nasdaq-derived universe is retained only for legacy fixtures; it is not an
+NSE symbol list and must not be used for NSE decisions. NSE instrument data is
+not yet available.
 
 The setups are computed from daily closes only (spark has no highs or lows),
 so they are close cousins of the reel's `refs/scan.py`, which used highs and
@@ -101,8 +112,8 @@ listed most traded first (price times volume).
 
 ## The opening-range breakout scan (during the session)
 
-The opening range is the first `--or-minutes` (15) of the session: the 9:30,
-9:35 and 9:40 five-minute bars. A hit is the first completed 5-minute bar
+The opening range is the first `--or-minutes` (15) of the session: the 9:15,
+9:20 and 9:25 five-minute bars. A hit is the first completed 5-minute bar
 to CLOSE above the range high, at that bar's close time.
 
 1. Stage 1, every symbol: spark closes of today's 5-minute bars, 20 a
@@ -123,13 +134,14 @@ spark requests, then 200 v8 charts): 2,448 usable charts, 1,782 candidates,
 the 200 most traded checked, 119 of those broke out. For a fast answer, scan
 the daily watchlist or a list of names you trade (`--watchlist`, `--symbols`).
 
-A chart is usable only when every 5-minute bar from 9:30 to the cutoff is
+A chart is usable only when every 5-minute bar from 9:15 to the cutoff is
 there; a missing bar means a halt or a thin stock. Null closes are dropped,
 a bar off the 5-minute grid (the live tick, like 10:58:07) is dropped, and a
-bar counts only once it is complete (start + 5 minutes). Before 9:50 AM, on a
-weekend or holiday, after the close, or after `no_entries_after` (an expired
-setup) it prints one plain line and writes nothing. The 1:00 PM early closes
-are in the calendar.
+bar counts only once it is complete (start + 5 minutes). Before the opening
+range completes, on a weekend, after the close, or after `no_entries_after`
+(an expired setup) it prints one plain line and writes nothing. Holiday and
+special-session status is unknown; weekdays carry a warning because no NSE
+holiday calendar is available.
 
 ## Data and limits
 
@@ -138,14 +150,14 @@ are in the calendar.
   or 5xx, one retry after a 5-second wait on a 429.
 - Partial results are said as partial: "Fetched 4,980 of 5,259 charts (279
   failed or had no data)". Never round a partial scan up to "the whole market".
-- NYSE holidays and early closes for 2026 and 2027 (nyse.com, read 2026-10-13).
+- NSE holiday and special-session calendar: unavailable in this phase.
 
 ## Steps
 
 1. Once a week or so: `scan.py universe`.
 2. Before the open: `scan.py daily`. Tell the user the counts (fetched,
    liquid, scanned, hits) and the top few by setup.
-3. After 9:50 AM ET (10:15 is the classic): `scan.py orb`. Tell the user how
+3. After the 15-minute opening range closes (09:30 IST): `scan.py orb`. Tell the user how
    many usable charts broke their range and when, and that a later hit is
    closer to the price now.
 4. The user picks one chart. Hand it on: `/trader-news TICKER` (what is moving
@@ -194,10 +206,11 @@ never calls data real time, and never promises that a setup works.
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.
-- Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
-- Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
-  passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
-  (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
-- Broker keys live in environment variables or the Claude Desktop config, never in the chat.
+- The scanner's Nasdaq/Yahoo results are legacy US data, not NSE data. Never
+  hand these results to an NSE paper-order workflow.
+- Paper execution is local-only. This skill cannot call a broker or an
+  external order-placement tool.
+- A scan is never approval. Ask for a clear yes before a separate, risk-checked
+  local paper simulation is recorded.
+- Live trading, margin, short selling, options, futures and F&O are disabled
+  throughout the NSE paper profile.

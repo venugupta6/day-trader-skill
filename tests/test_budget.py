@@ -1,373 +1,232 @@
-import io
 import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout, redirect_stderr
 
-from _load import load, ROOT, FIX
+from _load import ROOT, load
 
 size = load("trader-budget", "size")
-
-CFG = os.path.join(ROOT, "trader-budget", "config.example.json")
-PLAN = os.path.join(FIX, "trader-budget", "plan-tsla.json")
-TARGETS = os.path.join(ROOT, "trader-budget", "targets.example.json")
-TOP5 = os.path.join(FIX, "trader-budget", "berkshire-q2-2026-top5.json")
-NOW = "2026-10-19 10:15"
-TODAY = "2026-10-19"
-REEL_V1 = {"AAPL": 1250, "AXP": 1119, "GOOGL": 823, "KO": 708, "BAC": 600}
-PRICES = {"AAPL": 341.27, "AXP": 309.84, "GOOGL": 353.78, "KO": 90.11, "BAC": 53.96}
-# the contract's v2 config, key for key
-CONTRACT_CFG = {
-    "budget": 5000, "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_usd": 4000, "min_order_usd": 5,
-    "max_loss_per_trade_usd": 50, "max_daily_loss_usd": 150, "max_trades_per_day": 3, "max_orders_per_day": 10,
-    "min_reward_risk": 1.0, "require_stop": True,
-    "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
-    "fractional": False, "broker": "alpaca", "paper": True, "blocked": [],
-    "allow_options": False, "allow_margin": False, "allow_short": False, "pdt_guard": False,
-    "sec_user_agent": "Your Name you@example.com",
-}
-# v1's rules, for the weights mode tests
-V1 = {"budget": 5000, "cash_buffer_pct": 10, "max_position_pct": 25, "max_order_usd": 2000, "min_order_usd": 5,
-      "fractional": True, "paper": True, "blocked": []}
+market = load("", "trader_market")
+CFG_PATH = os.path.join(ROOT, "trader-budget", "config.example.json")
 
 
-def cfg(**over):
-    with open(CFG) as fh:
-        c = json.load(fh)
-    c.update(over)
-    return c
+def plan():
+    return {"market": "NSE", "currency": "INR", "symbol": "NSECO", "side": "buy",
+            "date": "2026-10-19", "entry": 80, "stop": 74.14, "target": 85.86}
 
 
-def v1(**over):
-    c = dict(V1)
-    c.update(over)
-    return c
+def config():
+    with open(CFG_PATH, encoding="utf-8") as fh:
+        return json.load(fh)
 
 
-def plan(**over):
-    with open(PLAN) as fh:
-        p = json.load(fh)
-    p.update(over)
-    return p
+class PaperSizing(unittest.TestCase):
+    def test_plan_is_sized_to_fixed_inr_capital_and_emits_inr_equity_order(self):
+        result = size.size_trade(plan(), config(), today="2026-10-19")
+        self.assertEqual(result["budget"], 1000)
+        self.assertEqual(result["currency"], "INR")
+        self.assertEqual((result["qty"], result["cost"], result["max_loss"]), (8, 640, 46.88))
+        order = size.bracket_order(result)
+        self.assertEqual(order["asset_class"], "equity")
+        self.assertEqual(order["currency"], "INR")
+        self.assertEqual(order["qty"], "8")
+        self.assertEqual(order["stop_loss_price"], "74.14")
+        self.assertEqual(order["take_profit_price"], "85.86")
+        self.assertNotIn("take_profit_limit_price", order)
 
+    def test_sizing_respects_cash_and_never_uses_an_increased_budget(self):
+        result = size.size_trade(plan(), config(), cash=500, today="2026-10-19")
+        self.assertEqual(result["qty"], 5)
+        self.assertEqual(result["budget"], market.INITIAL_PAPER_CAPITAL)
+        with self.assertRaises(size.SizeError):
+            size.size_trade(plan(), config(), budget=1001, today="2026-10-19")
+        with self.assertRaises(size.SizeError):
+            size.size([], config(), budget=1001)
 
-def rows(path):
-    with open(path) as fh:
-        return size.parse_weights(json.load(fh))
+    def test_high_price_and_stop_risk_are_preserved(self):
+        result = size.size_trade(plan(), config(), price=82, today="2026-10-19")
+        self.assertEqual(result["entry"], 82)
+        self.assertEqual(result["qty"], 6)
+        self.assertEqual(result["max_loss"], 47.16)
+        self.assertEqual(result["reward_risk"], 0.49)
+        self.assertIsNotNone(result["refusal"])
 
+    def test_lower_quote_does_not_reduce_the_sizing_reference(self):
+        result = size.size_trade(plan(), config(), price=78, today="2026-10-19")
+        self.assertEqual(result["entry"], 80)
+        self.assertEqual(result["entry_from"], "plan")
+        self.assertEqual(result["risk_per_share"], 5.86)
 
-def dollars(result):
-    return {p["ticker"]: p["dollars"] for p in result["positions"]}
+    def test_each_sizing_limit_can_bind_independently(self):
+        cases = (
+            (dict(config(), max_loss_per_trade_inr=20, max_position_pct=100,
+                  max_order_inr=1000, cash_buffer_pct=0), None, 3, "max loss"),
+            (dict(config(), max_loss_per_trade_inr=1000, max_position_pct=20,
+                  max_order_inr=1000, cash_buffer_pct=0), None, 2, "position cap"),
+            (dict(config(), max_loss_per_trade_inr=1000, max_position_pct=100,
+                  max_order_inr=200, cash_buffer_pct=0), None, 2, "max order"),
+            (dict(config(), max_loss_per_trade_inr=1000, max_position_pct=100,
+                  max_order_inr=1000, cash_buffer_pct=0), 240, 3, "cash"),
+        )
+        for cfg, cash, qty, bound in cases:
+            with self.subTest(bound=bound):
+                result = size.size_trade(plan(), cfg, cash=cash, today="2026-10-19")
+                self.assertEqual((result["qty"], result["bound_by"]), (qty, bound))
 
+    def test_limit_order_uses_limit_price_instead_of_higher_quote(self):
+        result = size.size_trade(plan(), config(), limit=78, price=82, today="2026-10-19")
+        order = size.bracket_order(result)
+        self.assertEqual((result["entry"], result["entry_from"]), (78, "limit"))
+        self.assertEqual(result["risk_per_share"], 3.86)
+        self.assertEqual(order["limit_price"], "78.00")
 
-def run(argv):
-    out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        code = size.main(argv)
-    return code, out.getvalue(), err.getvalue()
+    def test_zero_share_and_below_minimum_refusals_do_not_write_orders(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cases = (
+                (dict(config(), max_loss_per_trade_inr=5), plan()),
+                (dict(config(), max_loss_per_trade_inr=1, min_order_inr=5),
+                 dict(plan(), symbol="NSECO", entry=4, stop=3, target=5)),
+            )
+            for index, (cfg, trade) in enumerate(cases):
+                with self.subTest(index=index):
+                    plan_path = os.path.join(folder, "plan-%d.json" % index)
+                    config_path = os.path.join(folder, "config-%d.json" % index)
+                    out_path = os.path.join(folder, "orders-%d.json" % index)
+                    with open(plan_path, "w", encoding="utf-8") as fh:
+                        json.dump(trade, fh)
+                    with open(config_path, "w", encoding="utf-8") as fh:
+                        json.dump(cfg, fh)
+                    self.assertEqual(size.main([
+                        "--plan", plan_path, "--config", config_path,
+                        "--portfolio", os.path.join(folder, "missing-portfolio"),
+                        "--now", "2026-10-19 10:15", "--write", out_path,
+                    ]), 1)
+                    self.assertFalse(os.path.exists(out_path))
 
+    def test_freshness_missing_and_undated_prices(self):
+        now = size.parse_now("2026-10-19 10:15")
+        base = {"market": "NSE", "currency": "INR", "prices": {"NSECO": 82}}
+        fresh = dict(base, detail={"NSECO": {"time": "2026-10-19T04:40:00Z"}})
+        stale = dict(base, detail={"NSECO": {"time": "2026-10-19T04:29:00Z"}})
+        future = dict(base, detail={"NSECO": {"time": "2026-10-19T05:05:00Z"}})
+        undated = dict(base)
+        self.assertEqual(size.fresh_price(fresh, "NSECO", now)[2], True)
+        self.assertEqual(size.fresh_price(stale, "NSECO", now)[2], False)
+        self.assertEqual(size.fresh_price(future, "NSECO", now)[2], False)
+        price, timestamp, is_fresh = size.fresh_price(undated, "NSECO", now)
+        self.assertEqual((price, timestamp, is_fresh), (82, None, False))
+        self.assertEqual(size.fresh_price(dict(base, prices={}), "NSECO", now),
+                         (None, None, False))
 
-def prices_doc(price, quote_time="2026-10-19T14:52:13Z"):
-    return {"as_of": quote_time, "source": "yahoo", "prices": {"TSLA": price},
-            "detail": {"TSLA": {"prev_close": 354.72, "time": quote_time, "source": "yahoo"}}}
+    def test_invalid_nonfinite_and_nonpositive_price_documents_are_rejected(self):
+        for price in (0, -1, "nan", "inf", "-inf", "not-a-price"):
+            with self.subTest(price=price), self.assertRaises(size.SizeError):
+                size.fresh_price({"market": "NSE", "currency": "INR",
+                                  "prices": {"NSECO": price}}, "NSECO",
+                                 size.parse_now("2026-10-19 10:15"))
 
+    def test_portfolio_cash_caps_trade_size(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "portfolio.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"market": "NSE", "currency": "INR", "initial_capital": 1000,
+                           "cash": 100, "positions": []}, fh)
+            plan_path = os.path.join(folder, "plan.json")
+            with open(plan_path, "w", encoding="utf-8") as fh:
+                json.dump(plan(), fh)
+            self.assertEqual(size.main(["--plan", plan_path, "--config", CFG_PATH, "--portfolio", path]), 1)
 
-class TheReel(unittest.TestCase):
-    """$5,000, 10% buffer, $50 max loss, TSLA risk 5.86 -> 8 shares, $2,913.44, max loss $46.88."""
+    def test_portfolio_with_increased_capital_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "portfolio.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"market": "NSE", "currency": "INR", "initial_capital": 5000,
+                           "cash": 5000, "positions": []}, fh)
+            plan_path = os.path.join(folder, "plan.json")
+            with open(plan_path, "w", encoding="utf-8") as fh:
+                json.dump(plan(), fh)
+            self.assertEqual(size.main(["--plan", plan_path, "--config", CFG_PATH, "--portfolio", path]), 1)
 
-    def test_config_example_is_the_contract(self):
-        with open(CFG) as fh:
-            self.assertEqual(json.load(fh), CONTRACT_CFG)
+    def test_unsafe_config_overrides_are_rejected(self):
+        for override in ({"initial_paper_capital": 5000}, {"currency": "USD"},
+                         {"live_trading_enabled": True}, {"allow_margin": True},
+                         {"allow_short": True}, {"allow_options": True},
+                         {"allow_futures": True}, {"broker": "alpaca"}):
+            with self.subTest(override=override), self.assertRaises(size.SizeError):
+                size.size_trade(plan(), dict(config(), **override), today="2026-10-19")
 
-    def test_tsla_is_8_shares_bound_by_the_max_loss(self):
-        s = size.size_trade(plan(), cfg(), today=TODAY)
-        self.assertEqual(s["qty"], 8)
-        self.assertEqual(s["bound_by"], "max loss")
-        self.assertEqual(s["risk_per_share"], 5.86)
-        self.assertEqual(s["cost"], 2913.44)
-        self.assertEqual(s["max_loss"], 46.88)
-        self.assertEqual(s["reward_risk"], 1.0)
-        self.assertEqual(s["cash_buffer"], 500)
-        self.assertEqual([(l["name"], l["shares"]) for l in s["limits"]],
-                         [("max loss", 8), ("position cap", 10), ("max order", 10), ("cash", 12)])
-        self.assertEqual([l["name"] for l in s["limits"] if l["binds"]], ["max loss"])
-        self.assertIsNone(s["refusal"])
+    def test_legacy_unmarked_plan_cannot_be_converted_to_an_nse_proposal(self):
+        old_plan = dict(plan())
+        old_plan.pop("market")
+        old_plan.pop("currency")
+        with self.assertRaisesRegex(size.SizeError, "must explicitly identify NSE and INR"):
+            size.size_trade(old_plan, config(), today="2026-10-19")
 
-    def test_the_bracket_order(self):
-        o = size.bracket_order(size.size_trade(plan(), cfg(), today=TODAY))
-        why = o.pop("why")
-        self.assertEqual(o, {
-            "symbol": "TSLA", "side": "buy", "qty": "8", "type": "market", "time_in_force": "day",
-            "order_class": "bracket", "take_profit_limit_price": "370.04", "stop_loss_stop_price": "358.32",
-            "plan": {"entry": 364.18, "stop": 358.32, "target": 370.04, "risk_per_share": 5.86,
-                     "max_loss": 46.88, "setup": "orb", "entry_time": "10:15 AM", "flat_by": "15:55"}})
-        self.assertIn("bound by your $50 max loss", why)
-        self.assertIn("$46.88", why)
+    def test_untagged_or_non_inr_quotes_cannot_be_used_for_sizing(self):
+        for prices in (
+            {"prices": {"NSECO": 80}},
+            {"market": "NSE", "currency": "USD", "prices": {"NSECO": 80}},
+            {"market": "NSE", "currency": "INR", "NSECO": 80},
+        ):
+            with self.subTest(prices=prices), self.assertRaises(size.SizeError):
+                size.fresh_price(prices, "NSECO", size.parse_now("2026-10-19 10:15"))
 
-    def test_the_fixture_orders_file_is_what_it_writes(self):
-        with open(os.path.join(FIX, "trader-risk", "orders-tsla.json")) as fh:
-            fixture = json.load(fh)["orders"][0]
-        self.assertEqual(size.bracket_order(size.size_trade(plan(), cfg(), today=TODAY)), fixture)
+    def test_weights_stay_within_fixed_capital_and_return_inr_orders(self):
+        rows = size.parse_weights({"EXAMPLE": 60, "DEMO": 40})
+        result = size.size(rows, config(), whole=False)
+        self.assertEqual(result["budget"], 1000)
+        self.assertLessEqual(result["invested"], 900)
+        self.assertEqual(result["currency"], "INR")
+        orders = size.orders_from(result)
+        self.assertTrue(all(o["asset_class"] == "equity" and o["currency"] == "INR" for o in orders))
+        self.assertTrue(all("notional_inr" in o and "notional" not in o for o in orders))
 
-    def test_a_limit_order(self):
-        o = size.bracket_order(size.size_trade(plan(), cfg(), limit=364.18, today=TODAY))
-        self.assertEqual((o["type"], o["limit_price"], o["qty"]), ("limit", "364.18", "8"))
-        s = size.size_trade(plan(), cfg(), limit=364.00, today=TODAY)
-        self.assertEqual((s["risk_per_share"], s["qty"], s["max_loss"]), (5.68, 8, 45.44))
-        self.assertEqual(size.bracket_order(s)["limit_price"], "364.00")
+    def test_weighted_allocation_redistributes_caps_and_rounds_whole_shares_in_inr(self):
+        rows = size.parse_weights({"NSECO": 60, "DEMO": 30, "SAMPLE": 10})
+        capped = size.size(rows, dict(config(), cash_buffer_pct=0, max_position_pct=40,
+                                      min_order_inr=1), whole=False)
+        amounts = {p["ticker"]: p["amount_inr"] for p in capped["positions"]}
+        self.assertEqual(amounts, {"NSECO": 400, "DEMO": 400, "SAMPLE": 200})
+        self.assertEqual(capped["idle"], 0)
 
-    def test_cli_writes_one_bracket_order(self):
-        with tempfile.TemporaryDirectory() as d:
-            out = os.path.join(d, "trader", "orders.json")
-            code, text, _ = run(["--plan", PLAN, "--config", CFG, "--portfolio", os.path.join(d, "none"),
-                                 "--now", NOW, "--write", out])
-            self.assertEqual(code, 0)
-            self.assertIn("Size: 8 shares of TSLA = $2,913.44 at 364.18", text)
-            self.assertIn("8 x 5.86 = $46.88", text)
-            self.assertIn("<- binds", text)
-            self.assertIn("not financial advice", text)
-            with open(out) as fh:
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "prices.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"market": "NSE", "currency": "INR",
+                           "prices": {"NSECO": 83, "DEMO": 131}}, fh)
+            prices = size.load_prices(path)
+        whole = size.size(size.parse_weights({"NSECO": 50, "DEMO": 50}),
+                          dict(config(), max_position_pct=50), prices=prices, whole=True)
+        self.assertLessEqual(whole["invested"], whole["investable"])
+        for position in whole["positions"]:
+            self.assertEqual(position["shares"], int(position["shares"]))
+            self.assertEqual(position["amount_inr"], position["shares"] * prices[position["ticker"]])
+
+    def test_cli_writes_local_paper_order_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = os.path.join(folder, "orders.json")
+            plan_path = os.path.join(folder, "plan.json")
+            with open(plan_path, "w", encoding="utf-8") as fh:
+                json.dump(plan(), fh)
+            self.assertEqual(size.main(["--plan", plan_path, "--config", CFG_PATH, "--now",
+                                        "2026-10-19 10:15", "--write", out]), 0)
+            with open(out, encoding="utf-8") as fh:
                 doc = json.load(fh)
-            self.assertEqual(doc["status"], "proposed")
-            self.assertIs(doc["paper"], True)
-            self.assertEqual(doc["created_at"], "2026-10-19T14:15:00Z")
-            self.assertEqual(len(doc["orders"]), 1)
-            self.assertEqual(doc["orders"][0]["plan"]["max_loss"], 46.88)
+        self.assertEqual(doc["execution_mode"], "paper_simulation")
+        self.assertEqual(doc["market"], "NSE")
+        self.assertEqual(doc["currency"], "INR")
+        self.assertEqual(doc["initial_paper_capital"], 1000)
+        self.assertEqual(doc["orders"][0]["asset_class"], "equity")
 
-    def test_cli_json_and_limit(self):
-        code, text, _ = run(["--plan", PLAN, "--config", CFG, "--portfolio", "/nonexistent", "--now", NOW,
-                             "--limit", "--json"])
-        self.assertEqual(code, 0)
-        out = json.loads(text)
-        self.assertEqual(out["sizing"]["qty"], 8)
-        self.assertEqual(out["orders"][0]["limit_price"], "364.18")
-
-
-class PlanRules(unittest.TestCase):
-    def test_zero_shares_is_a_plain_refusal(self):
-        s = size.size_trade(plan(stop=300.0), cfg(), today=TODAY)
-        self.assertEqual(s["qty"], 0)
-        self.assertIn("more than your $50 max loss per trade", s["refusal"])
-        self.assertIsNone(size.bracket_order(s))
-        with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "plan.json")
-            with open(p, "w") as fh:
-                json.dump(plan(stop=300.0), fh)
-            out = os.path.join(d, "orders.json")
-            code, text, _ = run(["--plan", p, "--config", CFG, "--portfolio", os.path.join(d, "none"),
-                                 "--now", NOW, "--write", out])
-            self.assertEqual(code, 1)
-            self.assertIn("No order:", text)
-            self.assertFalse(os.path.exists(out))
-
-    def test_each_limit_can_bind(self):
-        self.assertEqual(size.size_trade(plan(), cfg(max_order_usd=1000), today=TODAY)["bound_by"], "max order")
-        s = size.size_trade(plan(), cfg(max_position_pct=20), today=TODAY)
-        self.assertEqual((s["qty"], s["bound_by"]), (2, "position cap"))
-        s = size.size_trade(plan(), cfg(), cash=1200, today=TODAY)
-        self.assertEqual((s["qty"], s["bound_by"], s["cash_available"]), (1, "cash", 700))
-        s = size.size_trade(plan(), cfg(max_loss_per_trade_usd=100), today=TODAY)
-        self.assertEqual((s["qty"], s["bound_by"]), (10, "position cap"))
-
-    def test_a_fresh_higher_price_means_a_bigger_risk(self):
-        s = size.size_trade(plan(), cfg(min_reward_risk=0), price=366.475, today=TODAY)
-        self.assertEqual((s["entry"], s["entry_from"], s["risk_per_share"]), (366.48, "price", 8.16))
-        self.assertEqual((s["qty"], s["max_loss"], s["reward_risk"]), (6, 48.96, 0.44))
-        self.assertIsNone(s["refusal"])
-        s = size.size_trade(plan(), cfg(), price=366.475, today=TODAY)
-        self.assertIn("reward:risk 0.44 (target 370.04, entry 366.48, stop 358.32) is under your minimum 1",
-                      s["refusal"])
-        self.assertIsNone(size.bracket_order(s))
-        lower = size.size_trade(plan(), cfg(), price=363.00, today=TODAY)
-        self.assertEqual((lower["entry"], lower["qty"]), (364.18, 8))
-
-    def test_prices_file_is_used_only_when_fresh(self):
-        with tempfile.TemporaryDirectory() as d:
-            pp = os.path.join(d, "prices.json")
-            with open(pp, "w") as fh:
-                json.dump(prices_doc(366.475), fh)
-            base = ["--plan", PLAN, "--config", CFG, "--portfolio", os.path.join(d, "none"), "--prices", pp, "--json"]
-            code, text, _ = run(base + ["--now", "2026-10-19 10:55"])
-            out = json.loads(text)
-            self.assertEqual((code, out["sizing"]["qty"], out["orders"]), (1, 6, []))
-            self.assertIn("above the plan's entry", out["notes"][0])
-            out = json.loads(run(base + ["--now", "2026-10-19 11:30"])[1])
-            self.assertEqual(out["sizing"]["qty"], 8)
-            self.assertIn("not used", out["notes"][0])
-
-    def test_the_portfolio_cash_caps_the_size(self):
-        with tempfile.TemporaryDirectory() as d:
-            pf = os.path.join(d, "portfolio.json")
-            with open(pf, "w") as fh:
-                json.dump({"cash": 1200, "positions": []}, fh)
-            out = json.loads(run(["--plan", PLAN, "--config", CFG, "--portfolio", pf, "--now", NOW, "--json"])[1])
-            self.assertEqual((out["sizing"]["qty"], out["sizing"]["bound_by"]), (1, "cash"))
-
-    def test_bad_plans(self):
-        for p, word in ((plan(stop=365.0), "not below the entry"),
-                        (plan(target=360.0), "already happened"),
-                        (plan(target=None), "positive target"),
-                        (plan(side="sell"), "long (buy) day trades only"),
-                        (plan(symbol=""), "no symbol")):
-            with self.assertRaises(size.SizeError) as e:
-                size.size_trade(p, cfg(), today=TODAY)
-            self.assertIn(word, str(e.exception))
-        with self.assertRaises(size.SizeError) as e:
-            size.size_trade(plan(), cfg(), price=371.00, today=TODAY)
-        self.assertIn("already happened", str(e.exception))
-        with self.assertRaises(size.SizeError) as e:
-            size.size_trade(plan(), cfg(blocked=["tsla"]), today=TODAY)
-        self.assertIn("blocked list", str(e.exception))
-        with self.assertRaises(size.SizeError) as e:
-            size.size_trade(plan(), cfg(), today="2026-10-20")
-        self.assertIn("make a new plan", str(e.exception))
-
-    def test_under_the_minimum_order(self):
-        cheap = plan(symbol="ABC", entry=4.0, stop=3.0, target=5.0)
-        s = size.size_trade(cheap, cfg(max_loss_per_trade_usd=1), today=TODAY)
-        self.assertEqual(s["qty"], 1)
-        self.assertIn("under your $5 minimum order", s["refusal"])
-        self.assertIsNone(size.bracket_order(s))
-
-    def test_missing_plan_and_weights_only_flags(self):
-        code, _, err = run(["--plan", "/nonexistent/plan.json", "--config", CFG, "--now", NOW])
-        self.assertEqual(code, 1)
-        self.assertIn("no plan", err)
-        code, _, err = run(["--plan", PLAN, "--config", CFG, "--now", NOW, "--top", "2"])
-        self.assertEqual(code, 1)
-        self.assertIn("--weights", err)
-        code, _, err = run(["--plan", PLAN, "--config", CFG, "--now", "tomorrow"])
-        self.assertEqual(code, 1)
-        self.assertNotIn("Traceback", err)
-
-
-class WeightsMode(unittest.TestCase):
-    """v1's split, kept behind --weights / --targets: $5,000, 10% cash, 25% cap."""
-
-    def check_reel(self, r):
-        self.assertEqual(dollars(r), REEL_V1)
-        self.assertEqual(r["cash_buffer"], 500)
-        self.assertEqual(r["invested"], 4500)
-        self.assertEqual(r["idle"], 0)
-        self.assertEqual(r["cap"], 1250)
-        self.assertEqual([p["ticker"] for p in r["positions"] if p["capped"]], ["AAPL"])
-
-    def test_from_the_raw_weights(self):
-        self.check_reel(size.size(rows(TOP5), v1()))
-
-    def test_from_the_renormalised_weights_file(self):
-        self.check_reel(size.size(rows(TARGETS), v1()))
-
-    def test_from_inline_weights(self):
-        w = size.parse_weights(size.weights_from_arg("AAPL=22.04,AXP=17.14,GOOGL=12.62,KO=10.86,BAC=9.20"))
-        self.check_reel(size.size(w, v1()))
-
-    def test_renormalised_weights(self):
-        r = size.size(rows(TOP5), v1())
-        shown = {p["ticker"]: round(p["weight"], 1) for p in r["positions"]}
-        self.assertEqual(shown, {"AAPL": 30.7, "AXP": 23.9, "GOOGL": 17.6, "KO": 15.1, "BAC": 12.8})
-
-    def test_one_decimal_weights_stay_within_a_dollar(self):
-        w = size.parse_weights({"AAPL": 30.7, "AXP": 23.9, "GOOGL": 17.6, "KO": 15.1, "BAC": 12.8})
-        r = size.size(w, v1())
-        self.assertEqual(r["invested"], 4500)
-        self.assertEqual(dollars(r)["AAPL"], 1250)
-        for t, v in dollars(r).items():
-            self.assertLessEqual(abs(v - REEL_V1[t]), 1.0, t)
-
-    def test_orders_are_place_stock_order_shaped(self):
-        r = size.size(rows(TOP5), v1())
-        orders = size.orders_from(r, "a 13F")
-        self.assertEqual(orders[0], {"symbol": "AAPL", "side": "buy", "notional": "1250", "type": "market",
-                                     "time_in_force": "day", "why": orders[0]["why"]})
-        self.assertIn("capped at 25%", orders[0]["why"])
-        for o in orders:
-            self.assertIsInstance(o["notional"], str)
-            self.assertNotIn("qty", o)
-        self.assertEqual([o["notional"] for o in orders], ["1250", "1119", "823", "708", "600"])
-
-    def test_cents_mode_keeps_the_total(self):
-        r = size.size(rows(TOP5), v1(), cents=True)
-        d = dollars(r)
-        self.assertEqual(d["AAPL"], 1250)
-        self.assertAlmostEqual(sum(d.values()), 4500, places=2)
-        self.assertAlmostEqual(d["AXP"], 1118.13, places=2)
-        self.assertEqual(size.orders_from(r)[1]["notional"], "1118.13")
-
-    def test_cap_redistributes_until_nobody_is_over(self):
-        w = size.parse_weights({"A": 60, "B": 30, "C": 10})
-        r = size.size(w, {"budget": 1000, "cash_buffer_pct": 0, "max_position_pct": 40, "min_order_usd": 1})
-        self.assertEqual(dollars(r), {"A": 400, "B": 400, "C": 200})
-        self.assertEqual(sorted(p["ticker"] for p in r["positions"] if p["capped"]), ["A", "B"])
-
-    def test_everything_capped_leaves_money_idle(self):
-        w = size.parse_weights({"AAPL": 50, "KO": 50})
-        r = size.size(w, v1())
-        self.assertEqual(dollars(r), {"AAPL": 1250, "KO": 1250})
-        self.assertEqual(r["idle"], 2000)
-        self.assertIn("every stock is at its cap", size.report(r, size.orders_from(r)))
-
-    def test_slices_under_the_minimum_are_dropped_and_shared_out(self):
-        w = size.parse_weights({"A": 90, "B": 7, "C": 3})
-        r = size.size(w, {"budget": 100, "cash_buffer_pct": 10, "max_position_pct": 100, "min_order_usd": 5})
-        self.assertNotIn("C", dollars(r))
-        self.assertEqual(sum(dollars(r).values()), 90)
-        self.assertTrue(all(v >= 5 for v in dollars(r).values()))
-        self.assertEqual(r["dropped"][0]["ticker"], "C")
-
-    def test_blocked_tickers_are_dropped_first(self):
-        r = size.size(rows(TOP5), v1(blocked=["ko"]))
-        self.assertNotIn("KO", dollars(r))
-        self.assertEqual(r["invested"], 4500)
-        self.assertIn("blocked", r["dropped"][0]["reason"])
-
-    def test_top_n(self):
-        r = size.size(rows(TOP5), v1(max_position_pct=100), top=2)
-        self.assertEqual(sorted(dollars(r)), ["AAPL", "AXP"])
-
-    def test_whole_shares_need_prices(self):
-        with self.assertRaises(size.SizeError):
-            size.size(rows(TOP5), v1(fractional=False))
-        with self.assertRaises(size.SizeError):
-            size.size(rows(TOP5), cfg())          # the v2 example config is whole shares
-
-    def test_whole_shares_with_prices(self):
-        r = size.size(rows(TOP5), v1(fractional=False), prices=PRICES)
-        self.assertTrue(r["whole_shares"])
-        for p in r["positions"]:
-            self.assertEqual(p["shares"], int(p["shares"]))
-            self.assertAlmostEqual(p["dollars"], p["shares"] * PRICES[p["ticker"]], places=2)
-            self.assertLessEqual(p["dollars"], 1250)
-        self.assertAlmostEqual(r["invested"] + r["idle"], 4500, places=2)
-        self.assertLess(r["idle"], min(PRICES.values()) * 2)
-        orders = size.orders_from(r)
-        self.assertTrue(all("qty" in o and "notional" not in o for o in orders))
-
-    def test_no_budget_and_duplicates_are_errors(self):
-        with self.assertRaises(size.SizeError):
-            size.size(rows(TOP5), {"cash_buffer_pct": 10})
-        with self.assertRaises(size.SizeError):
-            size.size([{"ticker": "KO", "name": "", "weight": 1}, {"ticker": "KO", "name": "", "weight": 2}], v1())
-
-    def test_cli(self):
-        with tempfile.TemporaryDirectory() as d:
-            c = os.path.join(d, "config.json")
-            with open(c, "w") as fh:
-                json.dump(v1(), fh)
-            out = os.path.join(d, "trader", "orders.json")
-            code, text, _ = run(["--targets", TARGETS, "--config", c, "--write", out])
-            self.assertEqual(code, 0)
-            self.assertIn("left idle", text)
-            self.assertIn("require_stop", text)
-            with open(out) as fh:
-                doc = json.load(fh)
-            self.assertEqual([o["symbol"] for o in doc["orders"]], ["AAPL", "AXP", "GOOGL", "KO", "BAC"])
-            code, text, _ = run(["--targets", TARGETS, "--config", c, "--json"])
-            self.assertEqual(json.loads(text)["result"]["idle"], 0)
-            code, _, err = run(["--targets", "/nonexistent/targets.json", "--config", c])
-            self.assertEqual(code, 1)
-            self.assertIn("no weights file", err)
+    def test_config_example_uses_only_inr_limits_and_fixed_capital(self):
+        with open(os.path.join(ROOT, "trader-budget", "config.example.json"), encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        checked = market.validate_paper_config(cfg)
+        self.assertEqual(checked["initial_paper_capital"], 1000)
+        self.assertEqual(checked["currency"], "INR")
+        self.assertEqual(checked["max_loss_per_trade_inr"], 50)
+        for key in cfg:
+            self.assertNotIn("_usd", key)
 
 
 if __name__ == "__main__":

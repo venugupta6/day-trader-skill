@@ -17,6 +17,11 @@ argument-hint: "[--stop or-mid|or-low|price:X|pct:X|atr:K] [--target 2R|1R|price
 
 # trader-exit
 
+> **NSE Phase 1 status:** session boundaries use 09:15–15:30 IST. NSE
+> holidays and special sessions are not modeled and are explicitly warned
+> about. Yahoo data and the US-symbol example below are legacy, not validated
+> NSE market data.
+
 The Exit Planner decides how a trade ends before it starts. The stop is where
 the setup has failed. The target is where you take what you came for. Both
 are set BEFORE the entry, written down and handed on, so nobody has to decide
@@ -29,22 +34,26 @@ and a neat plan does not change that.
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/exit.py" plan                          # trader/entry.json: midpoint stop, 2R target
 python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --stop or-mid --target 1R --write
-python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --stop atr:1.5           # needs the session's bars (Yahoo or --offline)
-python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --symbol TSLA --entry 364.18 --or-high 362.18 --or-low 354.47
+python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --stop atr:1.5 --offline NSECO.json # verified NSE/INR bars
+python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --symbol NSECO --market NSE --currency INR \
+  --entry 80 --or-high 79 --or-low 75 --date 2026-10-19
 python3 "${CLAUDE_SKILL_DIR}/exit.py" show                          # the current trader/plan.json
 ```
 
-Other flags: `--flat-by 15:55`, `--json`, `--now "2026-10-19 10:15"` (New
-York time), `--entry PRICE` with a waiting entry.json to plan ahead, `--setup
-level`, `--offline FILE` (a saved Yahoo chart JSON for an ATR stop).
+For a manual plan, `--market NSE` and `--currency INR` are required and the
+prices must be verified NSE values in rupees. Legacy entry files without
+those fields are refused. Other flags: `--flat-by 15:25`, `--json`,
+`--now "2026-10-19 10:15"` (IST),
+`--entry PRICE` with a waiting entry.json to plan ahead, `--setup
+level`, `--offline FILE` (a saved NSE/INR chart JSON for an ATR stop).
 
 ## What it reads and writes
 
 | file | what |
 | --- | --- |
 | `trader/entry.json` | the trigger from trader-entry: symbol, entry price, time, bar, opening range |
-| `trader/config.json` | `flat_by` (15:55) and `min_reward_risk` (1.0: a note here, trader-risk enforces it) |
-| Yahoo chart API | only for an `atr:K` stop: the session's bars up to the entry bar, free and unofficial |
+| `trader/config.json` | `flat_by` (15:25 IST) and `min_reward_risk` (1.0: a note here, trader-risk enforces it) |
+| Offline chart | only for an `atr:K` stop: must identify an NSE equity and INR; legacy Yahoo/US charts are refused |
 | `trader/plan.json` | with `--write`: entry, stop and its rule, target and its R, risk a share, reward:risk, flat by. trader-timemachine, trader-budget and trader-alerts read it |
 
 ## Stops and targets
@@ -66,9 +75,10 @@ A level setup has no opening range to lean on, so it needs a stop you name.
   below it. A risk under 0.05% of the price: too tight to survive the
   spread, normal wiggle would stop you out. An entry.json that has not
   triggered (unless you give `--entry`). A short: v2 plans longs only.
-- **Flat by.** 15:55 by default (or `flat_by` in the config). Out by then,
-  win or lose, no overnight hold. On a 1:00 p.m. early close it moves up to
-  12:55. An entry at or after the flat-by time is refused.
+- **Flat by.** 15:25 IST by default (or `flat_by` in the config). Out by
+  then, win or lose, no overnight hold. Holiday and special-session closes
+  are unknown because no NSE calendar is installed. An entry at or after the
+  flat-by time is refused.
 
 ## Steps
 
@@ -81,25 +91,25 @@ A level setup has no opening range to lean on, so it needs a stop you name.
 4. If it refuses, say the reason and the fix (a wider stop, a farther
    target). Never loosen anything on your own.
 5. Say once that the stop is a plan, not a guarantee.
-6. Hand off to `/trader-timemachine` to replay the plan, then `/trader-budget`
-   to size it to the max loss per trade. Offer `/trader-alerts` for the stop,
-   the target and the flat-by time. Claude can keep `entry.py watch` running
-   in the background or on a `/loop` until a setup triggers, then come here.
+6. Hand off to `/trader-budget` only after its entry, stop and target have been supplied or
+   verified as NSE prices in INR. The legacy Yahoo/US examples are not valid
+   NSE inputs. A resulting proposal remains a local paper simulation; ask the
+   user for a clear yes before recording its simulated fill.
 
 ## Example: the reel
 
-TSLA, Monday 2026-10-19. The entry is 364.18 at 10:15 AM (the 10:10 bar,
-bar 8) and the opening range is 354.47 to 362.18. `exit.py plan --stop
+Legacy TSLA fixture, Monday 2026-10-19. The entry is 364.18 at 10:00 AM (the
+09:55 bar, bar 8) and the opening range is 354.47 to 362.18. `exit.py plan --stop
 or-mid --target 1R --write`:
 
 ```
 Exit plan: TSLA long, Mon 2026-10-19, opening-range breakout on 5-minute bars
-  Entry         $364.18 at 10:15 AM (bar 8)
+  Entry         $364.18 at 10:00 AM (bar 8)
   Stop          $358.32  opening-range midpoint: ($362.18 + $354.47) / 2 = $358.325, rounded down
   Target        $370.04  1R (one times the risk)
   Risk a share  $5.86 (1.61% of the entry)
   Reward:risk   1.0
-  Flat by       15:55 ET, win or lose: no overnight hold
+  Flat by       15:25 IST, win or lose: no overnight hold
 ```
 
 The default 2R target would be 364.18 + 2 x 5.86 = 375.90. trader-budget then
@@ -123,10 +133,9 @@ make a plan pass, and never calls a stop a guarantee.
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.
-- Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
-- Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
-  passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
-  (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
-- Broker keys live in environment variables or the Claude Desktop config, never in the chat.
+- Paper trading only. Live trading is disabled by the NSE market profile and must not be enabled.
+- Legacy Yahoo/US price examples are not NSE quotes. Require verified NSE
+  inputs in INR before creating a paper sizing proposal.
+- Paper execution is local-only; this skill cannot call a broker or an
+  external order-placement tool.
+- Live trading, margin, short selling, options, futures and F&O are disabled.
